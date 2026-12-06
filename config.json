@@ -1,7 +1,7 @@
 {
   "brand_name": "TheDrunkBots",
   "admin_password": "admin123",
-  "mongo_uri": "mongodb+srv://elevatexsee_db_user:IJiv0DoDiVAg2XPd@neopi.46kt8er.mongodb.net",
+  "mongo_uri": "mongodb+srv://vikaspandey18900_db_user:3oQ3FnAJ94saszPO@cluster0.zobw815.mongodb.net",
   "telegram_bot_token": "9153110179:AAFk12pQSjZrT9ickgvc-MZkvtisc88DAyc",
   "telegram_api_id": 25396020,
   "telegram_api_hash": "228ea638bed51dd4ae3cc9e4e51e198c",
