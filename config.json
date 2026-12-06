@@ -22,7 +22,7 @@
   ],
   "maintenance_mode": false,
   "protect_content": false,
-  "solver_url": "https://turnstile-solver-n.up.railway.app",
+  "solver_url": "",
   "solver_api_key": null,
   "browser_channel": null,
   "headless": false,
