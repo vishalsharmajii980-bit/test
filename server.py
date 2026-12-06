@@ -271,17 +271,32 @@ async def resolve_link_core(
             fallback_candidates: list[dict] = []
             if use_tunnel:
                 candidates = await db.get_tunnel_candidates_for_url(key)
-                if len(candidates) > 1:
-                    # new proxy first for every link process (round-robin)
+                if candidates:
+                    # ALWAYS rotate / advance cursor for EVERY new link solve (like get2short new identity)
                     _tunnel_rr_cursor["n"] += 1
-                    k = _tunnel_rr_cursor["n"] % len(candidates)
-                    candidates = candidates[k:] + candidates[:k]
-                    log_fn(f"🔀 proxy rotation: process #{_tunnel_rr_cursor['n']} starts with {candidates[0].get('device_name') or candidates[0].get('device_id')} …{(candidates[0].get('proxy_url') or '')[-12:]}")
+                    if len(candidates) > 1:
+                        k = _tunnel_rr_cursor["n"] % len(candidates)
+                        candidates = candidates[k:] + candidates[:k]
+                    log_fn(
+                        f"🔀 NEW proxy for this solve (#{_tunnel_rr_cursor['n']}): "
+                        f"{candidates[0].get('device_name') or candidates[0].get('device_id')} "
+                        f"…{(candidates[0].get('proxy_url') or '')[-14:]}"
+                    )
                 if not candidates:
                     log_fn("⚠ Tunnel is enabled for this shortener, but no enabled tunnel device is online — using direct connection")
+                    fallback_candidates = await db.get_tunnel_candidates_for_url(key, ignore_shortener_toggle=True)
             else:
                 log_fn("⚡ Shortener tunnel disabled — solving via direct connection")
                 fallback_candidates = await db.get_tunnel_candidates_for_url(key, ignore_shortener_toggle=True)
+                if fallback_candidates and len(fallback_candidates) > 1:
+                    _tunnel_rr_cursor["n"] += 1
+                    k = _tunnel_rr_cursor["n"] % len(fallback_candidates)
+                    fallback_candidates = fallback_candidates[k:] + fallback_candidates[:k]
+                    log_fn(
+                        f"🔀 NEW fallback proxy for this solve (#{_tunnel_rr_cursor['n']}): "
+                        f"{fallback_candidates[0].get('device_name') or fallback_candidates[0].get('device_id')} "
+                        f"…{(fallback_candidates[0].get('proxy_url') or '')[-14:]}"
+                    )
             return candidates, fallback_candidates
 
         async def _on_tunnel_used(device_id: str | None, success: bool):
