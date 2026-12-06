@@ -1,7 +1,7 @@
 {
   "brand_name": "TheDrunkBots",
   "admin_password": "admin123",
-  "mongo_uri": "mongodb+srv://vikaspandey18900_db_user:3oQ3FnAJ94saszPO@cluster0.zobw815.mongodb.net",
+  "mongo_uri": "mongodb+srv://elevatexsee_db_user:IJiv0DoDiVAg2XPd@neopi.46kt8er.mongodb.net",
   "telegram_bot_token": "9153110179:AAFk12pQSjZrT9ickgvc-MZkvtisc88DAyc",
   "telegram_api_id": 25396020,
   "telegram_api_hash": "228ea638bed51dd4ae3cc9e4e51e198c",
@@ -22,7 +22,7 @@
   ],
   "maintenance_mode": false,
   "protect_content": false,
-  "solver_url": "",
+  "solver_url": "https://turnstile-solver-n.up.railway.app",
   "solver_api_key": null,
   "browser_channel": null,
   "headless": false,
@@ -62,7 +62,7 @@
   "cache_enabled": true,
   "cache_hours": 168.0,
   "proxy": "",
-  "welcome_message": "👋 <b>Hey {first_name}!</b>\n<blockquote>⚡ <b>Send me any supported shortlink and I will bypass ads, timers & captchas automatically to give you the direct destination link!</b></blockquote>\n\n✨ <b>𝗙𝗘𝗔𝗧𝗨𝗥𝗘𝗦 :</b>\n<blockquote>• 🚀 <b>Instant Cloud Cache</b> (0.01s for repeated links)\n• 📊 <b>Live Progress Bar & ETA</b> while bypassing\n• 🛡 <b>Auto Turnstile & Multi-Step Solver</b>\n• 🔗 <b>25+ Shorteners Supported</b></blockquote>\n━━━━━━━━━━━━━━━━━━━━━━\n🏷 <b>𝗣𝗢𝗪𝗘𝗥𝗘𝗗 𝗕𝗬 :</b> @TheDrunkBots",
+  "welcome_message": "\ud83d\udc4b <b>Hey {first_name}!</b>\n<blockquote>\u26a1 <b>Send me any supported shortlink and I will bypass ads, timers & captchas automatically to give you the direct destination link!</b></blockquote>\n\n\u2728 <b>\ud835\uddd9\ud835\uddd8\ud835\uddd4\ud835\udde7\ud835\udde8\ud835\udde5\ud835\uddd8\ud835\udde6 :</b>\n<blockquote>\u2022 \ud83d\ude80 <b>Instant Cloud Cache</b> (0.01s for repeated links)\n\u2022 \ud83d\udcca <b>Live Progress Bar & ETA</b> while bypassing\n\u2022 \ud83d\udee1 <b>Auto Turnstile & Multi-Step Solver</b>\n\u2022 \ud83d\udd17 <b>25+ Shorteners Supported</b></blockquote>\n\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\n\ud83c\udff7 <b>\ud835\udde3\ud835\udde2\ud835\uddea\ud835\uddd8\ud835\udde5\ud835\uddd8\ud835\uddd7 \ud835\uddd5\ud835\uddec :</b> @TheDrunkBots",
   "proxy_expired": true,
   "proxy_expired_notified_for": "",
   "shortener_tunnels": {
@@ -311,7 +311,7 @@
     "block_masked_redirect_routes": false,
     "custom_patterns": []
   },
-  "protected_message": "━━━━━━━━━━━━━━━━━━━━━━\n🛡 • <b>𝗣𝗥𝗢𝗧𝗘𝗖𝗧𝗘𝗗 𝗟𝗜𝗡𝗞 • 🛡</b>\n━━━━━━━━━━━━━━━━━━━━━━\n🚫 <b>This link cannot be bypassed!</b>\n\n<blockquote>🔒 <b>TheDrunkBots Security Shield</b>\nPlease open the link in your browser and complete the verification steps directly to support our bots and unlock your content.</blockquote>\n━━━━━━━━━━━━━━━━━━━━━━",
+  "protected_message": "\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\n\ud83d\udee1 \u2022 <b>\ud835\udde3\ud835\udde5\ud835\udde2\ud835\udde7\ud835\uddd8\ud835\uddd6\ud835\udde7\ud835\uddd8\ud835\uddd7 \ud835\udddf\ud835\udddc\ud835\udde1\ud835\uddde \u2022 \ud83d\udee1</b>\n\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\n\ud83d\udeab <b>This link cannot be bypassed!</b>\n\n<blockquote>\ud83d\udd12 <b>TheDrunkBots Security Shield</b>\nPlease open the link in your browser and complete the verification steps directly to support our bots and unlock your content.</blockquote>\n\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501",
   "premium_only_enabled": true,
   "free_trial_limit": 3,
   "paytm_mid": "PKNtOC25387320837859",
@@ -332,7 +332,7 @@
       "label": "1 Month",
       "days": 30,
       "amount": 100,
-      "price_str": "₹ 100",
+      "price_str": "\u20b9 100",
       "badge": "Popular",
       "enabled": true
     },
@@ -343,7 +343,7 @@
       "label": "3 Months",
       "days": 90,
       "amount": 250,
-      "price_str": "₹ 250",
+      "price_str": "\u20b9 250",
       "badge": "Best Value",
       "enabled": true
     },
@@ -354,7 +354,7 @@
       "label": "6 Months",
       "days": 180,
       "amount": 450,
-      "price_str": "₹ 450",
+      "price_str": "\u20b9 450",
       "badge": "Mega Saver",
       "enabled": true
     }

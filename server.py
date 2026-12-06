@@ -18,6 +18,8 @@ import sys
 import time
 import uuid
 import webbrowser
+from datetime import date, datetime
+from typing import Any
 
 import aiohttp
 from aiohttp import web
@@ -37,6 +39,24 @@ CACHE_PATH = os.path.join(HERE, "results.json")
 db = Database(CFG_PATH, CACHE_PATH)
 ws_tunnels = WsTunnelManager(db)
 cfg = Config.load(CFG_PATH)
+
+
+def _json_default(obj: Any):
+    """Make datetime/date (and similar) JSON-safe for aiohttp responses."""
+    if isinstance(obj, datetime):
+        return obj.timestamp()
+    if isinstance(obj, date):
+        return obj.isoformat()
+    if hasattr(obj, "timestamp") and callable(obj.timestamp):
+        try:
+            return float(obj.timestamp())
+        except Exception:
+            pass
+    raise TypeError(f"Object of type {obj.__class__.__name__} is not JSON serializable")
+
+
+def _json_response(data: Any, status: int = 200, **kwargs) -> web.Response:
+    return web.json_response(data, status=status, dumps=lambda o: json.dumps(o, default=_json_default), **kwargs)
 
 
 def _apply_db_settings_to_cfg():
@@ -1161,7 +1181,7 @@ async def download_android_apk_route(_: web.Request):
 
 # --- Autonomous AI Engineer & Code Sync Routes ---
 async def ai_status_route(_: web.Request):
-    return web.json_response(await ai_engineer.get_dashboard_state())
+    return _json_response(await ai_engineer.get_dashboard_state())
 
 
 async def ai_run_route(req: web.Request):

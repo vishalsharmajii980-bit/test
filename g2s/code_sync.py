@@ -49,6 +49,37 @@ def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _to_ts(val: Any) -> float:
+    """Normalize Mongo/Python timestamps to float epoch seconds.
+    Handles datetime objects, numeric strings, ints/floats, and None.
+    """
+    if val is None:
+        return 0.0
+    if isinstance(val, (int, float)):
+        return float(val)
+    # datetime / date from motor/pymongo
+    if hasattr(val, "timestamp") and callable(val.timestamp):
+        try:
+            return float(val.timestamp())
+        except Exception:
+            return 0.0
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return 0.0
+        try:
+            return float(s)
+        except ValueError:
+            pass
+        try:
+            from datetime import datetime
+
+            return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+        except Exception:
+            return 0.0
+    return 0.0
+
+
 class CodeSyncManager:
     def __init__(self, root_dir: str, db: Any, bypasser_Getter=None):
         self.root_dir = os.path.abspath(root_dir)
@@ -128,7 +159,7 @@ class CodeSyncManager:
 
                 if meta is not None:
                     mongo_hash = meta.get("sha256")
-                    mongo_updated_at = float(meta.get("updated_at") or 0)
+                    mongo_updated_at = _to_ts(meta.get("updated_at"))
                     cur_rev = int(meta.get("revision") or 1)
                     if mongo_hash and mongo_hash != local_hash:
                         doc = (
@@ -363,7 +394,7 @@ class CodeSyncManager:
                         if isinstance(dyn_r, dict):
                             from . import engine as _eng
                             _eng.set_dynamic_rules(dyn_r)
-                        req_restart_ts = float(s_doc.get("remote_restart_ts") or 0)
+                        req_restart_ts = _to_ts(s_doc.get("remote_restart_ts"))
                         if req_restart_ts > self._last_restart_ack_ts:
                             self._last_restart_ack_ts = max(time.time(), req_restart_ts)
                             await self.db.db.settings.update_one(
@@ -403,7 +434,7 @@ class CodeSyncManager:
                     if not meta:
                         continue
                     remote_hash = meta.get("sha256")
-                    remote_updated_at = float(meta.get("updated_at") or 0)
+                    remote_updated_at = _to_ts(meta.get("updated_at"))
                     cur_rev = int(meta.get("revision") or 1)
                     if remote_hash and remote_hash != local_hash:
                         # If local file was NOT modified since boot/last sync, MongoDB was updated remotely -> pull!
@@ -798,7 +829,7 @@ class CodeSyncManager:
                         "revision": doc.get("revision", 1),
                         "sha256": (doc.get("sha256") or "")[:12],
                         "ai_modified": bool(doc.get("ai_modified")),
-                        "updated_at": doc.get("updated_at"),
+                        "updated_at": _to_ts(doc.get("updated_at")),
                         "author": doc.get("author", "baseline"),
                         "last_commit_msg": doc.get("last_commit_msg", ""),
                         "github_pushed": bool(doc.get("github_pushed")),

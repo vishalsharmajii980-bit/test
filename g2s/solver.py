@@ -629,3 +629,46 @@ class TurnstileSolver:
             raise SolverError(
                 f"Turnstile solve failed (remote={last_err}, local={local_exc})"
             ) from local_exc
+
+    async def solve_challenge(self, siteurl: str, timeout: int | None = None) -> dict:
+        """Clear Cloudflare "Just a moment..." via remote POST /solve-challenge.
+
+        Returns dict with keys: url, title, user_agent, cookies (list), html, elapsed.
+        Raises SolverError on failure. Requires self.base (e.g. turnstile-solver-n.up.railway.app).
+        """
+        if not self.base:
+            raise SolverError("solve_challenge requires remote solver_url")
+        to = int(timeout or max(self.timeout, 45))
+        to = max(15, min(to, 120))
+        body = {"siteurl": siteurl, "timeout": to}
+        last_err: Exception | None = None
+        for attempt in range(2):
+            try:
+                s = await self._get_session()
+                # Client timeout > server timeout + queue headroom (README)
+                async with s.post(
+                    self.base + "/solve-challenge",
+                    json=body,
+                    headers=self._headers(),
+                    timeout=aiohttp.ClientTimeout(total=to + 30),
+                ) as r:
+                    status_code = r.status
+                    data = await r.json(content_type=None)
+            except Exception as e:
+                last_err = e
+                await asyncio.sleep(1.0)
+                continue
+            if isinstance(data, dict) and (
+                data.get("cookies") is not None or data.get("html") or data.get("user_agent")
+            ):
+                return data
+            err_code = data.get("error_code") if isinstance(data, dict) else f"http_{status_code}"
+            err_msg = data.get("error") if isinstance(data, dict) else str(data)
+            last_err = SolverError(f"{err_code}: {err_msg}")
+            if status_code in (401, 403, 404, 410, 502, 503):
+                break
+            if err_code in ("too_many_concurrent", "rate_limited"):
+                await asyncio.sleep(1.5)
+                continue
+            break
+        raise SolverError(f"solve_challenge failed for {siteurl}: {last_err}")

@@ -2426,6 +2426,8 @@ class Bypasser:
         if job.base in ("liteshort.com", "nowshort.com"):
             if await self._try_liteshort_nowshort_direct(job):
                 return _done()
+            if getattr(job, "browser_handoff_url", None):
+                return {"_browser_handoff": job.browser_handoff_url, "steps": list(job.steps)}
             if job.fatal:
                 raise BypassError(job.fatal)
         if job.base in ("arolinks.com", "vplink.in"):
@@ -6883,136 +6885,341 @@ class Bypasser:
         return cur if cur != url else None
 
     async def _try_liteshort_nowshort_direct(self, job: Job) -> bool:
-        """Direct lock-free aiohttp origin bypass for liteshort.com and nowshort.com (~6.0s via 159.198.79.28)."""
+        """Edge + blog-hop solver for liteshort.com / nowshort.com.
+
+        Working path (origin pin often dead):
+          1) GET public short URL (CF edge)
+          2) nowshort may land on /st?api=... quick-link form — fill api+url from query, POST
+          3) Blog hops (mytpguide) via *safelink* forms only
+          4) Final link.liteshort.com/<alias> go-link form
+          5) Wait counter_value timer, POST /links/go with X-CSRF-Token
+          6) If dest is still open.nowshort / shortener, unwrap another layer
+          CF "Just a moment" → remote turnstile-solver /solve-challenge
+        """
         alias = urlparse(job.start_url).path.strip("/")
-        if not alias or "/" in alias or alias.lower() in ("links", "auth", "admin", "member", "pages", "api"):
+        if not alias or "/" in alias or alias.lower() in (
+            "links", "auth", "admin", "member", "pages", "api", "st"
+        ):
             return False
 
         import html as _html
-        import random
-        import ssl
         import aiohttp
+        from urllib.parse import urljoin, parse_qs, urlencode
 
-        is_nowshort = job.base == "nowshort.com"
-        final_host = "open.nowshort.com" if is_nowshort else "link.liteshort.com"
-        origin_ip = (
-            (DYNAMIC_RULES.get("origin_ips") or {}).get(final_host)
-            or (DYNAMIC_RULES.get("origin_ips") or {}).get(job.base)
-            or "159.198.79.28"
+        is_nowshort = "nowshort" in (job.base or "")
+        start_public = job.start_url if job.start_url.startswith("http") else (
+            f"https://{'nowshort.com' if is_nowshort else 'liteshort.com'}/{alias}"
         )
-        fake_ip = self._new_res_ip()  # rev34: NEW residential identity for EVERY solve
-        job.log(f"🔀 {job.base} solve via NEW residential proxy identity {fake_ip}")
-        ssl_ctx = ssl.create_default_context()
-        ssl_ctx.check_hostname = False
-        ssl_ctx.verify_mode = ssl.CERT_NONE
         ua = (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:159.0) "
+            "Gecko/20100101 Firefox/159.0"
         )
-        hdrs = {
-            "Host": final_host,
-            "User-Agent": ua,
-            "Accept-Language": "en-US,en;q=0.9",
-            "CF-Connecting-IP": fake_ip,
-            "CF-IPCountry": "IN",
-        }
+        job.log(f"🔀 {job.base} edge+blog solve")
+        job.log(f"Opening {start_public}")
+
+        def _is_shortener_host(h: str) -> bool:
+            h = (h or "").lower()
+            return any(
+                x in h
+                for x in (
+                    "liteshort.com",
+                    "nowshort.com",
+                    "mytpguide.com",
+                    "open.nowshort",
+                )
+            )
+
+        def _find_safelink_form(html: str):
+            for fm in re.finditer(r"<form\b([^>]*)>(.*?)</form>", html or "", re.S | re.I):
+                attrs, body = fm.group(1), fm.group(2)
+                names = re.findall(r'\bname=["\']([^"\']+)["\']', body, re.I)
+                if not any(
+                    re.search(r"safelink|wpsafelink|newwpsafelink", n, re.I) for n in names
+                ):
+                    continue
+                act = re.search(r'\baction=["\']([^"\']*)["\']', attrs, re.I)
+                fields: dict[str, str] = {}
+                for inp in re.findall(r"<input[^>]*>", body, re.I):
+                    nm = re.search(r'\bname=["\']([^"\']+)["\']', inp, re.I)
+                    if not nm:
+                        continue
+                    vl = re.search(r'\bvalue=["\']([^"\']*)["\']', inp, re.I)
+                    fields[nm.group(1)] = _html.unescape(vl.group(1)) if vl else ""
+                return (act.group(1) if act else ""), fields
+            return None, None
+
+        def _parse_go_form(html: str):
+            m = re.search(
+                r'<form[^>]*id=["\']go-link["\'][^>]*>(.*?)</form>',
+                html or "",
+                re.S | re.I,
+            )
+            if not m:
+                return None, {}
+            full = m.group(0)
+            act = re.search(r'action=["\']([^"\']*)["\']', full, re.I)
+            fields: dict[str, str] = {}
+            for inp in re.findall(r"<input[^>]+>", full, re.I):
+                nm = re.search(r'name=["\']([^"\']+)["\']', inp, re.I)
+                if not nm:
+                    continue
+                vl = re.search(r'value=["\']([^"\']*)["\']', inp, re.I)
+                # HTML may pre-percent-encode token values; unescape entities only
+                fields[nm.group(1)] = _html.unescape(vl.group(1)) if vl else ""
+            return (act.group(1) if act else "/links/go"), fields
+
+        def _encode_form(fields: dict) -> str:
+            # Decode any pre-encoded %XX once so urlencode does not double-encode
+            items = []
+            for k, v in fields.items():
+                try:
+                    from urllib.parse import unquote as _uq
+                    items.append((k, _uq(str(v))))
+                except Exception:
+                    items.append((k, str(v)))
+            return urlencode(items)
+
+        async def _cf_clear(session, page_url: str, html: str, status: int):
+            """Clear CF challenge via remote /solve-challenge; inject cookies."""
+            if status != 403 and "Just a moment" not in (html or "") and "cf-browser-verification" not in (html or "").lower():
+                return page_url, html, status, ua
+            job.log(f"🛡 CF challenge — solve-challenge {page_url[:80]}")
+            try:
+                chal = await self.solver.solve_challenge(page_url, timeout=90)
+            except Exception as e_cf:
+                job.log(f"⚠ solve-challenge failed: {type(e_cf).__name__}: {e_cf}")
+                return page_url, html, status, ua
+            ua2 = (chal.get("user_agent") or ua).strip()
+            try:
+                from yarl import URL as _YURL
+            except Exception:
+                _YURL = None
+            for c in chal.get("cookies") or []:
+                if not isinstance(c, dict) or not c.get("name"):
+                    continue
+                try:
+                    if _YURL is not None:
+                        session.cookie_jar.update_cookies(
+                            {c["name"]: c.get("value") or ""},
+                            response_url=_YURL(page_url),
+                        )
+                    else:
+                        session.cookie_jar.update_cookies(
+                            {c["name"]: c.get("value") or ""}
+                        )
+                except Exception:
+                    pass
+            html2 = chal.get("html") or ""
+            url2 = chal.get("url") or page_url
+            if "Just a moment" in html2:
+                async with session.get(
+                    url2, headers={"User-Agent": ua2}, allow_redirects=True
+                ) as rf:
+                    return str(rf.url), await rf.text(), rf.status, ua2
+            job.log(f"✔ CF cleared ({chal.get('elapsed', '?')}s)")
+            return url2, html2, 200, ua2
+
         try:
+            timeout = aiohttp.ClientTimeout(total=90, connect=20)
             async with aiohttp.ClientSession(
-                cookie_jar=aiohttp.DummyCookieJar(),
-                timeout=aiohttp.ClientTimeout(total=25, connect=10),
+                timeout=timeout,
+                cookie_jar=aiohttp.CookieJar(unsafe=True),
+                headers={"User-Agent": ua, "Accept-Language": "en-US,en;q=0.9"},
             ) as s:
-                job.log(f"Opening {job.start_url}")
-                async with s.get(
-                    f"https://{origin_ip}/{alias}",
-                    headers=hdrs,
-                    ssl=ssl_ctx,
-                    allow_redirects=False,
-                ) as r0:
-                    if r0.status == 404:
-                        raise BypassError(f"Shortener link not found (404 on {job.base})")
-                    c0 = {}
-                    for sc in r0.headers.getall("Set-Cookie", []):
-                        kv = sc.split(";", 1)[0].strip()
-                        if "=" in kv:
-                            k, v = kv.split("=", 1)
-                            c0[k] = v
-                    loc0 = r0.headers.get("Location") or ""
+                cur_ua = ua
+                # --- layer loop (nowshort can wrap through liteshort then open.nowshort) ---
+                current = start_public
+                seen: set[str] = set()
+                for layer in range(5):
+                    if current in seen:
+                        break
+                    seen.add(current)
 
-                job.steps.append(job.start_url)
-                if is_nowshort:
-                    ref_url = "https://link.liteshort.com/"
-                else:
-                    p_loc = urlparse(loc0)
-                    ref_url = (
-                        f"{p_loc.scheme}://{p_loc.hostname}/"
-                        if p_loc.hostname
-                        else "https://lucky.zaikahub.com/"
+                    async with s.get(current, allow_redirects=True, headers={"User-Agent": cur_ua}) as r0:
+                        status = r0.status
+                        html = await r0.text()
+                        current = str(r0.url)
+                    current, html, status, cur_ua = await _cf_clear(s, current, html, status)
+
+                    # --- quick-link (liteshort /st?api=... used by nowshort) ---
+                    if re.search(r'id=["\']quick-link["\']', html or "", re.I):
+                        mform = re.search(
+                            r'<form[^>]*id=["\']quick-link["\'][^>]*>(.*?)</form>',
+                            html, re.S | re.I,
+                        )
+                        if mform:
+                            full = mform.group(0)
+                            act_m = re.search(r'action=["\']([^"\']*)["\']', full, re.I)
+                            act = _html.unescape(act_m.group(1)).replace("&amp;", "&") if act_m else current
+                            dest = urljoin(current, act)
+                            qs = parse_qs(urlparse(dest).query)
+                            fields: dict[str, str] = {}
+                            for inp in re.findall(r"<input[^>]+>", full, re.I):
+                                nm = re.search(r'name=["\']([^"\']+)["\']', inp, re.I)
+                                if not nm:
+                                    continue
+                                vl = re.search(r'value=["\']([^"\']*)["\']', inp, re.I)
+                                fields[nm.group(1)] = _html.unescape(vl.group(1)) if vl else ""
+                            if not fields.get("api") and qs.get("api"):
+                                fields["api"] = qs["api"][0]
+                            if not fields.get("url") and qs.get("url"):
+                                fields["url"] = qs["url"][0]
+                            job.log(f"quick-link POST → fill api/url from query")
+                            async with s.post(
+                                dest,
+                                data=_encode_form(fields),
+                                headers={
+                                    "User-Agent": cur_ua,
+                                    "Referer": current,
+                                    "Origin": f"{urlparse(current).scheme}://{urlparse(current).hostname}",
+                                    "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                                },
+                                allow_redirects=True,
+                            ) as rq:
+                                status = rq.status
+                                html = await rq.text()
+                                current = str(rq.url)
+                            job.log(f"quick-link → {current}")
+                            current, html, status, cur_ua = await _cf_clear(s, current, html, status)
+
+                    # --- blog entry ---
+                    bm = re.search(
+                        r'href=["\'](https?://[^"\']*(?:mytpguide|join\.php)[^"\']*)["\']',
+                        html or "",
+                        re.I,
                     )
-                override_ref = (DYNAMIC_RULES.get("referer_overrides") or {}).get(job.base)
-                if override_ref:
-                    ref_url = override_ref
+                    if bm:
+                        blog = _html.unescape(bm.group(1))
+                        job.log(f"blog → {blog[:80]}")
+                        async with s.get(
+                            blog,
+                            headers={"User-Agent": cur_ua, "Referer": current},
+                            allow_redirects=True,
+                        ) as rb:
+                            status = rb.status
+                            html = await rb.text()
+                            current = str(rb.url)
+                        current, html, status, cur_ua = await _cf_clear(s, current, html, status)
 
-                c0["ab"] = "2"
-                cookie_str = "; ".join(f"{k}={v}" for k, v in c0.items())
-                async with s.get(
-                    f"https://{origin_ip}/{alias}",
-                    headers={**hdrs, "Referer": ref_url, "Cookie": cookie_str},
-                    ssl=ssl_ctx,
-                    allow_redirects=False,
-                ) as r1:
-                    if r1.status == 404:
-                        raise BypassError(f"Shortener link not found (404 on {final_host})")
-                    for sc in r1.headers.getall("Set-Cookie", []):
-                        kv = sc.split(";", 1)[0].strip()
-                        if "=" in kv:
-                            k, v = kv.split("=", 1)
-                            c0[k] = v
-                    b1 = await r1.text()
+                    # --- safelink hops ---
+                    for hop in range(12):
+                        host_now = (urlparse(current).hostname or "").lower()
+                        if host_now.startswith("link.liteshort.") or host_now.startswith("link.nowshort."):
+                            break
+                        action, fields = _find_safelink_form(html or "")
+                        if fields:
+                            dest = urljoin(current, action) if action else current
+                            job.log(f"safelink hop {hop}: {list(fields.keys())[0]}")
+                            async with s.post(
+                                dest,
+                                data=_encode_form(fields),
+                                headers={
+                                    "User-Agent": cur_ua,
+                                    "Referer": current,
+                                    "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                                },
+                                allow_redirects=True,
+                            ) as rh:
+                                status = rh.status
+                                html = await rh.text()
+                                current = str(rh.url)
+                            current, html, status, cur_ua = await _cf_clear(s, current, html, status)
+                            continue
+                        lm = re.search(
+                            r'href=["\'](https?://link\.(?:liteshort|nowshort)\.com/[^"\']+)["\']',
+                            html or "",
+                            re.I,
+                        )
+                        if lm:
+                            dest = _html.unescape(lm.group(1))
+                            job.log(f"final host → {dest}")
+                            async with s.get(
+                                dest,
+                                headers={"User-Agent": cur_ua, "Referer": current},
+                                allow_redirects=True,
+                            ) as rl:
+                                status = rl.status
+                                html = await rl.text()
+                                current = str(rl.url)
+                            current, html, status, cur_ua = await _cf_clear(s, current, html, status)
+                            continue
+                        break
 
-                fm = re.search(r'<form[^>]*id=["\']go-link["\'][^>]*>(.*?)</form>', b1, re.S | re.I)
-                if not fm:
-                    return False
-                fields = {}
-                for inp in re.findall(r"<input[^>]+>", fm.group(1), re.I):
-                    nm = re.search(r'name=["\']([^"\']+)["\']', inp, re.I)
-                    vl = re.search(r'value=["\']([^"\']*)["\']', inp, re.I)
-                    if nm:
-                        fields[nm.group(1)] = _html.unescape(vl.group(1)) if vl else ""
+                    # --- go-link submit ---
+                    action, fields = _parse_go_form(html or "")
+                    if not fields:
+                        # open.nowshort sometimes is itself a go-link page after layer-0
+                        if "go-link" not in (html or ""):
+                            job.log(f"⚠ no go-link form at {current[:80]}")
+                            if layer == 0:
+                                job.browser_handoff_url = current
+                            break
+                        action, fields = _parse_go_form(html or "")
+                    if not fields:
+                        break
 
-                final_page_url = f"https://{final_host}/{alias}"
-                job.steps.append(final_page_url)
-                job.log("Reached the shortener's final page")
-                wait_sec = float((DYNAMIC_RULES.get("timer_overrides") or {}).get(job.base, 5.5))
-                job.log("Page timer detected — running in real time (server-checked)")
-                await asyncio.sleep(wait_sec)
+                    cm = re.search(r'"counter_value"\s*:\s*(\d+)', html or "")
+                    wait_sec = float(
+                        (DYNAMIC_RULES.get("timer_overrides") or {}).get(job.base, 0) or 0
+                    )
+                    if not wait_sec:
+                        wait_sec = min(max((int(cm.group(1)) if cm else 5) + 1.0, 6.0), 30.0)
+                    job.log(f"Page timer — waiting {wait_sec:.0f}s (server-checked)")
+                    await asyncio.sleep(wait_sec)
 
-                cookie_str = "; ".join(f"{k}={v}" for k, v in c0.items())
-                go_hdrs = {
-                    **hdrs,
-                    "Referer": final_page_url,
-                    "Origin": f"https://{final_host}",
-                    "X-Requested-With": "XMLHttpRequest",
-                    "X-CSRF-Token": c0.get("csrfToken", fields.get("_csrfToken", "")),
-                    "Cookie": cookie_str,
-                    "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-                    "Accept": "application/json, text/javascript, */*; q=0.01",
-                }
-                job.log("Submitting final form to fetch destination…")
-                async with s.post(
-                    f"https://{origin_ip}/links/go",
-                    data=fields,
-                    headers=go_hdrs,
-                    ssl=ssl_ctx,
-                ) as r2:
-                    d2 = await r2.json(content_type=None)
-                if isinstance(d2, dict) and d2.get("status") == "success" and d2.get("url"):
-                    dest = str(d2["url"]).strip()
-                    if await self._finalize_or_unwrap_dest(job, dest, final_page_url, "links/go API"):
+                    go_host = urlparse(current).hostname or "link.liteshort.com"
+                    go_url = urljoin(current, action or "/links/go")
+                    # csrf from cookie jar
+                    csrf = fields.get("_csrfToken", "")
+                    try:
+                        for cookie in s.cookie_jar:
+                            if getattr(cookie, "key", None) == "csrfToken" or getattr(cookie, "name", None) == "csrfToken":
+                                csrf = cookie.value or csrf
+                    except Exception:
+                        pass
+                    job.log(f"POST {go_url}")
+                    async with s.post(
+                        go_url,
+                        data=_encode_form(fields),
+                        headers={
+                            "User-Agent": cur_ua,
+                            "Referer": current,
+                            "Origin": f"https://{go_host}",
+                            "X-Requested-With": "XMLHttpRequest",
+                            "X-CSRF-Token": csrf,
+                            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                            "Accept": "application/json, text/javascript, */*; q=0.01",
+                        },
+                    ) as rgo:
+                        try:
+                            data = await rgo.json(content_type=None)
+                        except Exception:
+                            data = {"raw": (await rgo.text())[:300]}
+
+                    if not (isinstance(data, dict) and data.get("status") == "success" and data.get("url")):
+                        job.log(f"⚠ links/go unexpected: {str(data)[:200]}")
+                        job.browser_handoff_url = current
+                        return False
+
+                    dest = str(data["url"]).strip()
+                    job.log(f"links/go → {dest[:100]}")
+                    dest_host = (urlparse(dest).hostname or "").lower()
+                    if _is_shortener_host(dest_host) and "t.me" not in dest_host:
+                        # another shortener layer (e.g. open.nowshort.com)
+                        job.log(f"↻ unwrap layer {layer + 1}: {dest_host}")
+                        current = dest
+                        continue
+
+                    if await self._finalize_or_unwrap_dest(job, dest, current, "links/go API"):
                         return True
+                    return False
+
+                job.browser_handoff_url = current
+                return False
         except BypassError:
             raise
-        except Exception:
-            pass
+        except Exception as e:
+            job.log(f"⚠ {job.base} edge+blog solve failed: {type(e).__name__}: {e}")
         return False
 
     async def _try_babylinks_direct(self, job: Job) -> bool:
