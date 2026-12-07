@@ -1611,10 +1611,6 @@ class Database:
             return True
         if any(d in u_low for d in ("avbypassbot.koyeb.app", "directlinker.com")):
             return False
-        # nowshort / open.nowshort verification gate often blocks datacenter IPs and times out
-        # without residential tunnel — force tunnel when available so every solve gets a real proxy.
-        if any(d in u_low for d in ("nowshort.com", "open.nowshort.com")):
-            return True
         dom = _extract_shortener_domain(url)
         if not dom or dom in ("avbypassbot.koyeb.app", "directlinker.com"):
             return False

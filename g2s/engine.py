@@ -7020,19 +7020,11 @@ class Bypasser:
             return url2, html2, 200, ua2
 
         try:
-            # NEW residential identity for EVERY nowshort/liteshort solve (same pattern as get2short/babylinks)
-            fake_ip = self._new_res_ip()
-            job.log(f"🔀 {job.base} solve with NEW residential identity {fake_ip}")
-            res_hdrs = self._res_ip_headers(fake_ip)
             timeout = aiohttp.ClientTimeout(total=90, connect=20)
             async with aiohttp.ClientSession(
                 timeout=timeout,
                 cookie_jar=aiohttp.CookieJar(unsafe=True),
-                headers={
-                    "User-Agent": ua,
-                    "Accept-Language": "en-US,en;q=0.9",
-                    **res_hdrs,
-                },
+                headers={"User-Agent": ua, "Accept-Language": "en-US,en;q=0.9"},
             ) as s:
                 cur_ua = ua
                 # --- layer loop (nowshort can wrap through liteshort then open.nowshort) ---
@@ -7043,7 +7035,7 @@ class Bypasser:
                         break
                     seen.add(current)
 
-                    async with s.get(current, allow_redirects=True, headers={"User-Agent": cur_ua, **res_hdrs}) as r0:
+                    async with s.get(current, allow_redirects=True, headers={"User-Agent": cur_ua}) as r0:
                         status = r0.status
                         html = await r0.text()
                         current = str(r0.url)
@@ -11591,12 +11583,8 @@ class Bypasser:
                 init_ref = "https://sarkarijobcorner.com/"
             elif job.base == "vplink.in":
                 init_ref = "https://bcsakhi.in/"
-            # nowshort / open.nowshort verification pages can be slow under CF + residential proxy;
-            # use slightly longer timeout and prefer domcontentloaded when host matches.
-            _goto_timeout = 60000 if ("nowshort" in (url or "").lower()) else 45000
-            _wait_until = "domcontentloaded" if ("nowshort" in (url or "").lower()) else "commit"
             try:
-                await page.goto(url, wait_until=_wait_until, timeout=_goto_timeout, referer=init_ref)
+                await page.goto(url, wait_until="commit", timeout=45000, referer=init_ref)
             except Exception as e:
                 cur_u = ""
                 try:
@@ -11621,9 +11609,9 @@ class Bypasser:
                             except Exception:
                                 pass
                         await self._attach(job, page)
-                    await asyncio.sleep(1.5)
+                    await asyncio.sleep(1.0)
                     try:
-                        await page.goto(url, wait_until=_wait_until, timeout=_goto_timeout, referer=init_ref)
+                        await page.goto(url, wait_until="commit", timeout=45000, referer=init_ref)
                     except Exception as e2:
                         cur_u2 = ""
                         try:
