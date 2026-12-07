@@ -2424,12 +2424,19 @@ class Bypasser:
                     raise BypassError(job.fatal)
                 await asyncio.sleep(1.0)
         if job.base in ("liteshort.com", "nowshort.com"):
-            if await self._try_liteshort_nowshort_direct(job):
-                return _done()
+            # Same model as get2short: fresh CF-Connecting-IP identity every attempt,
+            # no tunnel device required. A few retries cover CF / open.nowshort bounce.
+            for _ls in range(3):
+                if _ls:
+                    log(f"🔁 {job.base} attempt {_ls + 1}/3 with a NEW residential header identity…")
+                    job.browser_handoff_url = None
+                if await self._try_liteshort_nowshort_direct(job):
+                    return _done()
+                if job.fatal:
+                    raise BypassError(job.fatal)
+                await asyncio.sleep(1.0)
             if getattr(job, "browser_handoff_url", None):
                 return {"_browser_handoff": job.browser_handoff_url, "steps": list(job.steps)}
-            if job.fatal:
-                raise BypassError(job.fatal)
         if job.base in ("arolinks.com", "vplink.in"):
             if await self._try_arolinks_direct(job):
                 return _done()
@@ -6887,14 +6894,13 @@ class Bypasser:
     async def _try_liteshort_nowshort_direct(self, job: Job) -> bool:
         """Edge + blog-hop solver for liteshort.com / nowshort.com.
 
-        Working path (origin pin often dead):
-          1) GET public short URL (CF edge)
-          2) nowshort may land on /st?api=... quick-link form — fill api+url from query, POST
-          3) Blog hops (mytpguide) via *safelink* forms only
-          4) Final link.liteshort.com/<alias> go-link form
-          5) Wait counter_value timer, POST /links/go with X-CSRF-Token
-          6) If dest is still open.nowshort / shortener, unwrap another layer
-          CF "Just a moment" → remote turnstile-solver /solve-challenge
+        Path:
+          1) GET public short URL (optional residential tunnel proxy + fresh CF-Connecting-IP)
+          2) nowshort → /st?api= quick-link (fill api+url from query)
+          3) Intermediate may be mytpguide / portalresult / other safelink blogs
+          4) link.liteshort.com/<alias> go-link + counter_value timer → POST /links/go
+          5) Nested shortener (get2short, open.nowshort, …) unwrapped once; open.nowshort
+             cycle is broken (no infinite loop / 280s browser burn)
         """
         alias = urlparse(job.start_url).path.strip("/")
         if not alias or "/" in alias or alias.lower() in (
@@ -6903,21 +6909,51 @@ class Bypasser:
             return False
 
         import html as _html
+        import random
         import aiohttp
-        from urllib.parse import urljoin, parse_qs, urlencode
+        from urllib.parse import urljoin, parse_qs, urlencode, unquote as _unquote
 
         is_nowshort = "nowshort" in (job.base or "")
-        start_public = job.start_url if job.start_url.startswith("http") else (
+        start_public = job.start_url if str(job.start_url).startswith("http") else (
             f"https://{'nowshort.com' if is_nowshort else 'liteshort.com'}/{alias}"
         )
         ua = (
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:159.0) "
             "Gecko/20100101 Firefox/159.0"
         )
-        job.log(f"🔀 {job.base} edge+blog solve")
+
+        # --- per-solve residential identity + optional tunnel proxy (like get2short) ---
+        res_ip = self._new_res_ip()
+        proxy_url = None
+        try:
+            _px_pool = []
+            for c in (self._fresh_live_tunnel_candidates() or []):
+                px = (c.get("proxy_url") or "").strip()
+                if px and not self._is_proxy_expired(px) and px not in _px_pool:
+                    _px_pool.append(px)
+            if _px_pool:
+                proxy_url = random.choice(_px_pool)  # new proxy pick per solve
+        except Exception:
+            proxy_url = None
+        if not proxy_url:
+            for cand in (
+                getattr(self.cfg, "proxy", None),
+                getattr(getattr(self, "_parent", None), "cfg", None)
+                and getattr(self._parent.cfg, "proxy", None),
+            ):
+                if cand and not self._is_proxy_expired(str(cand)):
+                    proxy_url = str(cand).strip()
+                    break
+
+        job.log(
+            f"🔀 {job.base} edge+blog solve "
+            f"(residential identity {res_ip}"
+            + (f", proxy …{proxy_url[-18:]}" if proxy_url else ", direct")
+            + ")"
+        )
         job.log(f"Opening {start_public}")
 
-        def _is_shortener_host(h: str) -> bool:
+        def _is_nested_shortener(h: str) -> bool:
             h = (h or "").lower()
             return any(
                 x in h
@@ -6926,8 +6962,17 @@ class Bypasser:
                     "nowshort.com",
                     "mytpguide.com",
                     "open.nowshort",
+                    "get2short.com",
+                    "portalresult",
                 )
             )
+
+        def _is_open_nowshort(u: str) -> bool:
+            try:
+                p = urlparse(u)
+                return (p.hostname or "").lower().startswith("open.nowshort.")
+            except Exception:
+                return False
 
         def _find_safelink_form(html: str):
             for fm in re.finditer(r"<form\b([^>]*)>(.*?)</form>", html or "", re.S | re.I):
@@ -6964,32 +7009,46 @@ class Bypasser:
                 if not nm:
                     continue
                 vl = re.search(r'value=["\']([^"\']*)["\']', inp, re.I)
-                # HTML may pre-percent-encode token values; unescape entities only
                 fields[nm.group(1)] = _html.unescape(vl.group(1)) if vl else ""
             return (act.group(1) if act else "/links/go"), fields
 
         def _encode_form(fields: dict) -> str:
-            # Decode any pre-encoded %XX once so urlencode does not double-encode
             items = []
             for k, v in fields.items():
                 try:
-                    from urllib.parse import unquote as _uq
-                    items.append((k, _uq(str(v))))
+                    items.append((k, _unquote(str(v))))
                 except Exception:
                     items.append((k, str(v)))
             return urlencode(items)
 
+        def _hdr(extra: dict | None = None) -> dict:
+            h = {
+                "User-Agent": ua,
+                "Accept-Language": "en-US,en;q=0.9",
+                **self._res_ip_headers(res_ip),
+            }
+            if extra:
+                h.update(extra)
+            return h
+
         async def _cf_clear(session, page_url: str, html: str, status: int):
-            """Clear CF challenge via remote /solve-challenge; inject cookies."""
-            if status != 403 and "Just a moment" not in (html or "") and "cf-browser-verification" not in (html or "").lower():
-                return page_url, html, status, ua
+            nonlocal ua, res_ip
+            if (
+                status != 403
+                and "Just a moment" not in (html or "")
+                and "cf-browser-verification" not in (html or "").lower()
+            ):
+                return page_url, html, status
             job.log(f"🛡 CF challenge — solve-challenge {page_url[:80]}")
             try:
                 chal = await self.solver.solve_challenge(page_url, timeout=90)
             except Exception as e_cf:
                 job.log(f"⚠ solve-challenge failed: {type(e_cf).__name__}: {e_cf}")
-                return page_url, html, status, ua
+                # rotate residential identity for next attempts
+                res_ip = self._new_res_ip()
+                return page_url, html, status
             ua2 = (chal.get("user_agent") or ua).strip()
+            ua = ua2 or ua
             try:
                 from yarl import URL as _YURL
             except Exception:
@@ -7013,33 +7072,53 @@ class Bypasser:
             url2 = chal.get("url") or page_url
             if "Just a moment" in html2:
                 async with session.get(
-                    url2, headers={"User-Agent": ua2}, allow_redirects=True
+                    url2, headers=_hdr({"User-Agent": ua}), allow_redirects=True
                 ) as rf:
-                    return str(rf.url), await rf.text(), rf.status, ua2
+                    return str(rf.url), await rf.text(), rf.status
             job.log(f"✔ CF cleared ({chal.get('elapsed', '?')}s)")
-            return url2, html2, 200, ua2
+            return url2, html2, 200
 
         try:
-            timeout = aiohttp.ClientTimeout(total=90, connect=20)
-            async with aiohttp.ClientSession(
-                timeout=timeout,
-                cookie_jar=aiohttp.CookieJar(unsafe=True),
-                headers={"User-Agent": ua, "Accept-Language": "en-US,en;q=0.9"},
-            ) as s:
-                cur_ua = ua
-                # --- layer loop (nowshort can wrap through liteshort then open.nowshort) ---
-                current = start_public
-                seen: set[str] = set()
-                for layer in range(5):
-                    if current in seen:
-                        break
-                    seen.add(current)
+            timeout = aiohttp.ClientTimeout(total=100, connect=20)
+            jar = aiohttp.CookieJar(unsafe=True)
+            sess_kw: dict = {
+                "timeout": timeout,
+                "cookie_jar": jar,
+                "headers": _hdr(),
+            }
+            if proxy_url:
+                sess_kw["trust_env"] = False
+            async with aiohttp.ClientSession(**sess_kw) as s:
+                # Apply proxy per-request via proxy= arg (more reliable than session default)
+                def _proxy_kw():
+                    return {"proxy": proxy_url} if proxy_url else {}
 
-                    async with s.get(current, allow_redirects=True, headers={"User-Agent": cur_ua}) as r0:
-                        status = r0.status
-                        html = await r0.text()
-                        current = str(r0.url)
-                    current, html, status, cur_ua = await _cf_clear(s, current, html, status)
+                current = start_public
+                seen_pages: set[str] = set()
+                open_ns_seen: set[str] = set()
+
+                for layer in range(4):
+                    if current in seen_pages and layer > 0:
+                        job.log(f"⚠ cycle on {current[:80]} — stop")
+                        break
+                    seen_pages.add(current)
+
+                    try:
+                        async with s.get(
+                            current,
+                            allow_redirects=True,
+                            headers=_hdr(),
+                            **_proxy_kw(),
+                        ) as r0:
+                            status = r0.status
+                            html = await r0.text()
+                            current = str(r0.url)
+                    except Exception as e_get:
+                        job.log(f"⚠ GET failed ({type(e_get).__name__}) — rotate identity")
+                        res_ip = self._new_res_ip()
+                        continue
+
+                    current, html, status = await _cf_clear(s, current, html, status)
 
                     # --- quick-link (liteshort /st?api=... used by nowshort) ---
                     if re.search(r'id=["\']quick-link["\']', html or "", re.I):
@@ -7050,7 +7129,11 @@ class Bypasser:
                         if mform:
                             full = mform.group(0)
                             act_m = re.search(r'action=["\']([^"\']*)["\']', full, re.I)
-                            act = _html.unescape(act_m.group(1)).replace("&amp;", "&") if act_m else current
+                            act = (
+                                _html.unescape(act_m.group(1)).replace("&amp;", "&")
+                                if act_m
+                                else current
+                            )
                             dest = urljoin(current, act)
                             qs = parse_qs(urlparse(dest).query)
                             fields: dict[str, str] = {}
@@ -7059,32 +7142,39 @@ class Bypasser:
                                 if not nm:
                                     continue
                                 vl = re.search(r'value=["\']([^"\']*)["\']', inp, re.I)
-                                fields[nm.group(1)] = _html.unescape(vl.group(1)) if vl else ""
+                                fields[nm.group(1)] = (
+                                    _html.unescape(vl.group(1)) if vl else ""
+                                )
                             if not fields.get("api") and qs.get("api"):
                                 fields["api"] = qs["api"][0]
                             if not fields.get("url") and qs.get("url"):
                                 fields["url"] = qs["url"][0]
-                            job.log(f"quick-link POST → fill api/url from query")
+                            job.log("quick-link POST → fill api/url from query")
                             async with s.post(
                                 dest,
                                 data=_encode_form(fields),
-                                headers={
-                                    "User-Agent": cur_ua,
-                                    "Referer": current,
-                                    "Origin": f"{urlparse(current).scheme}://{urlparse(current).hostname}",
-                                    "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-                                },
+                                headers=_hdr(
+                                    {
+                                        "Referer": current,
+                                        "Origin": f"{urlparse(current).scheme}://{urlparse(current).hostname}",
+                                        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                                    }
+                                ),
                                 allow_redirects=True,
+                                **_proxy_kw(),
                             ) as rq:
                                 status = rq.status
                                 html = await rq.text()
                                 current = str(rq.url)
                             job.log(f"quick-link → {current}")
-                            current, html, status, cur_ua = await _cf_clear(s, current, html, status)
+                            current, html, status = await _cf_clear(
+                                s, current, html, status
+                            )
 
-                    # --- blog entry ---
+                    # --- blog / intermediate entry (mytpguide, portalresult, join.php) ---
                     bm = re.search(
-                        r'href=["\'](https?://[^"\']*(?:mytpguide|join\.php)[^"\']*)["\']',
+                        r'href=["\'](https?://[^"\']*(?:mytpguide|join\.php|portalresult|'
+                        r'grandyojna|earn\.[^"\']+)[^"\']*)["\']',
                         html or "",
                         re.I,
                     )
@@ -7093,18 +7183,25 @@ class Bypasser:
                         job.log(f"blog → {blog[:80]}")
                         async with s.get(
                             blog,
-                            headers={"User-Agent": cur_ua, "Referer": current},
+                            headers=_hdr({"Referer": current}),
                             allow_redirects=True,
+                            **_proxy_kw(),
                         ) as rb:
                             status = rb.status
                             html = await rb.text()
                             current = str(rb.url)
-                        current, html, status, cur_ua = await _cf_clear(s, current, html, status)
+                        current, html, status = await _cf_clear(s, current, html, status)
 
                     # --- safelink hops ---
                     for hop in range(12):
                         host_now = (urlparse(current).hostname or "").lower()
-                        if host_now.startswith("link.liteshort.") or host_now.startswith("link.nowshort."):
+                        if host_now.startswith("link.liteshort.") or host_now.startswith(
+                            "link.nowshort."
+                        ):
+                            break
+                        if host_now.startswith("open.nowshort.") and "go-link" in (
+                            html or ""
+                        ):
                             break
                         action, fields = _find_safelink_form(html or "")
                         if fields:
@@ -7113,17 +7210,21 @@ class Bypasser:
                             async with s.post(
                                 dest,
                                 data=_encode_form(fields),
-                                headers={
-                                    "User-Agent": cur_ua,
-                                    "Referer": current,
-                                    "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-                                },
+                                headers=_hdr(
+                                    {
+                                        "Referer": current,
+                                        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                                    }
+                                ),
                                 allow_redirects=True,
+                                **_proxy_kw(),
                             ) as rh:
                                 status = rh.status
                                 html = await rh.text()
                                 current = str(rh.url)
-                            current, html, status, cur_ua = await _cf_clear(s, current, html, status)
+                            current, html, status = await _cf_clear(
+                                s, current, html, status
+                            )
                             continue
                         lm = re.search(
                             r'href=["\'](https?://link\.(?:liteshort|nowshort)\.com/[^"\']+)["\']',
@@ -7135,27 +7236,27 @@ class Bypasser:
                             job.log(f"final host → {dest}")
                             async with s.get(
                                 dest,
-                                headers={"User-Agent": cur_ua, "Referer": current},
+                                headers=_hdr({"Referer": current}),
                                 allow_redirects=True,
+                                **_proxy_kw(),
                             ) as rl:
                                 status = rl.status
                                 html = await rl.text()
                                 current = str(rl.url)
-                            current, html, status, cur_ua = await _cf_clear(s, current, html, status)
+                            current, html, status = await _cf_clear(
+                                s, current, html, status
+                            )
                             continue
                         break
 
                     # --- go-link submit ---
                     action, fields = _parse_go_form(html or "")
                     if not fields:
-                        # open.nowshort sometimes is itself a go-link page after layer-0
-                        if "go-link" not in (html or ""):
-                            job.log(f"⚠ no go-link form at {current[:80]}")
-                            if layer == 0:
-                                job.browser_handoff_url = current
-                            break
-                        action, fields = _parse_go_form(html or "")
-                    if not fields:
+                        job.log(f"⚠ no go-link form at {current[:80]}")
+                        # open.nowshort without go-link often means redirect-to-st; only retry once
+                        if _is_open_nowshort(current) and current not in open_ns_seen:
+                            open_ns_seen.add(current)
+                            continue
                         break
 
                     cm = re.search(r'"counter_value"\s*:\s*(\d+)', html or "")
@@ -7163,17 +7264,20 @@ class Bypasser:
                         (DYNAMIC_RULES.get("timer_overrides") or {}).get(job.base, 0) or 0
                     )
                     if not wait_sec:
-                        wait_sec = min(max((int(cm.group(1)) if cm else 5) + 1.0, 6.0), 30.0)
+                        wait_sec = min(
+                            max((int(cm.group(1)) if cm else 5) + 1.0, 6.0), 30.0
+                        )
                     job.log(f"Page timer — waiting {wait_sec:.0f}s (server-checked)")
                     await asyncio.sleep(wait_sec)
 
                     go_host = urlparse(current).hostname or "link.liteshort.com"
                     go_url = urljoin(current, action or "/links/go")
-                    # csrf from cookie jar
                     csrf = fields.get("_csrfToken", "")
                     try:
                         for cookie in s.cookie_jar:
-                            if getattr(cookie, "key", None) == "csrfToken" or getattr(cookie, "name", None) == "csrfToken":
+                            if getattr(cookie, "key", None) == "csrfToken" or getattr(
+                                cookie, "name", None
+                            ) == "csrfToken":
                                 csrf = cookie.value or csrf
                     except Exception:
                         pass
@@ -7181,40 +7285,71 @@ class Bypasser:
                     async with s.post(
                         go_url,
                         data=_encode_form(fields),
-                        headers={
-                            "User-Agent": cur_ua,
-                            "Referer": current,
-                            "Origin": f"https://{go_host}",
-                            "X-Requested-With": "XMLHttpRequest",
-                            "X-CSRF-Token": csrf,
-                            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-                            "Accept": "application/json, text/javascript, */*; q=0.01",
-                        },
+                        headers=_hdr(
+                            {
+                                "Referer": current,
+                                "Origin": f"https://{go_host}",
+                                "X-Requested-With": "XMLHttpRequest",
+                                "X-CSRF-Token": csrf,
+                                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                                "Accept": "application/json, text/javascript, */*; q=0.01",
+                            }
+                        ),
+                        **_proxy_kw(),
                     ) as rgo:
                         try:
                             data = await rgo.json(content_type=None)
                         except Exception:
                             data = {"raw": (await rgo.text())[:300]}
 
-                    if not (isinstance(data, dict) and data.get("status") == "success" and data.get("url")):
+                    if not (
+                        isinstance(data, dict)
+                        and data.get("status") == "success"
+                        and data.get("url")
+                    ):
                         job.log(f"⚠ links/go unexpected: {str(data)[:200]}")
-                        job.browser_handoff_url = current
+                        res_ip = self._new_res_ip()
+                        # one more attempt with new identity if first fail
+                        if layer == 0:
+                            continue
                         return False
 
                     dest = str(data["url"]).strip()
                     job.log(f"links/go → {dest[:100]}")
                     dest_host = (urlparse(dest).hostname or "").lower()
-                    if _is_shortener_host(dest_host) and "t.me" not in dest_host:
-                        # another shortener layer (e.g. open.nowshort.com)
-                        job.log(f"↻ unwrap layer {layer + 1}: {dest_host}")
+
+                    # --- open.nowshort cycle break ---
+                    if _is_open_nowshort(dest):
+                        if dest in open_ns_seen:
+                            job.log(
+                                "⚠ open.nowshort cycle detected — stop loop, rotate identity "
+                                "(headers-only like get2short; tunnel NOT required)"
+                            )
+                            # Avoid 45s×2 browser burn on open.nowshort which often never commits
+                            # Return False so outer tier can retry job with a fresh identity
+                            return False
+                        open_ns_seen.add(dest)
+                        job.log(f"↻ unwrap open.nowshort once: {dest_host}")
                         current = dest
+                        # fresh identity for the nested hop
+                        res_ip = self._new_res_ip()
                         continue
 
-                    if await self._finalize_or_unwrap_dest(job, dest, current, "links/go API"):
+                    # other nested shorteners (get2short etc.) → shared finalizer
+                    if _is_nested_shortener(dest_host) and "t.me" not in dest_host:
+                        job.log(f"↻ nested shortener {dest_host} → finalize")
+                        if await self._finalize_or_unwrap_dest(
+                            job, dest, current, "links/go API"
+                        ):
+                            return True
+                        return False
+
+                    if await self._finalize_or_unwrap_dest(
+                        job, dest, current, "links/go API"
+                    ):
                         return True
                     return False
 
-                job.browser_handoff_url = current
                 return False
         except BypassError:
             raise
