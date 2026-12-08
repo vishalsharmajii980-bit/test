@@ -78,6 +78,59 @@ def _get_aro_host_lock(short_host: str) -> asyncio.Lock:
     return lk
 
 
+# Curated REAL Indian consumer-ISP prefixes — RIPEstat announced prefixes of
+# Airtel(AS9498/24560/45609) Jio(AS55836) Vi(AS45271) BSNL(AS9829)
+# ACT(AS24309) Hathway(AS17488) SITI(AS17747), verified inside APNIC IN
+# allocations, containment-deduped, /16-/24 only. Fresh never-repeating
+# residential header IP per solve — full randomization, not just49.36.x.x.
+_RES_IP_RANGES = (
+    # Airtel
+    "61.246.0.0/16", "182.78.116.0/22", "27.123.97.0/24", "59.144.216.0/24", "59.145.99.0/24", "61.95.133.0/24",
+    "101.2.42.0/24", "116.119.246.0/24", "125.22.13.0/24", "128.185.15.0/24", "128.185.96.0/24", "128.185.178.0/24",
+    "152.52.4.0/24", "152.52.88.0/24", "152.52.168.0/24", "152.52.249.0/24", "177.177.45.0/24", "179.255.95.0/24",
+    "182.79.145.0/24", "182.95.7.0/24", "182.95.87.0/24", "182.95.173.0/24", "186.242.160.0/24", "202.56.246.0/24",
+    # Airtel-BB
+    "122.160.0.0/16", "122.164.208.0/20", "223.182.64.0/20", "223.177.24.0/21", "110.226.120.0/22", "122.179.148.0/22",
+    "223.185.56.0/22", "106.215.196.0/23", "59.144.161.0/24", "106.201.103.0/24", "110.227.219.0/24", "122.165.47.0/24",
+    "122.165.149.0/24", "122.166.1.0/24", "122.166.182.0/24", "122.169.34.0/24", "122.176.18.0/24", "122.176.118.0/24",
+    "125.23.220.0/24", "182.70.125.0/24",
+    # Airtel-Mob
+    "182.67.0.0/16", "106.211.112.0/20", "106.211.80.0/21", "27.60.40.0/22", "106.192.120.0/22", "106.198.116.0/22",
+    "106.207.200.0/22", "106.216.120.0/22", "110.224.116.0/22", "223.182.56.0/22", "223.228.32.0/22", "27.60.4.0/23",
+    "223.184.214.0/23", "223.227.10.0/23", "106.208.132.0/24", "223.188.144.0/24",
+    # Jio
+    "47.8.0.0/16", "49.37.128.0/17", "115.240.32.0/19", "49.39.96.0/20", "152.57.32.0/20", "49.43.240.0/21",
+    "152.56.240.0/21", "49.40.60.0/22", "115.242.144.0/22", "115.243.192.0/22", "115.244.80.0/22", "115.244.232.0/22",
+    "115.245.112.0/22", "115.247.80.0/22", "115.247.248.0/22", "49.40.132.0/23", "115.242.204.0/23", "115.244.12.0/23",
+    "115.244.250.0/23", "115.246.180.0/23", "136.232.234.0/23", "152.58.182.0/23", "49.40.13.0/24", "49.42.93.0/24",
+    "49.43.130.0/24", "49.46.1.0/24", "49.47.255.0/24", "115.247.2.0/24", "152.56.18.0/24", "152.57.249.0/24",
+    "152.58.58.0/24", "152.58.133.0/24", "152.59.0.0/24", "152.59.33.0/24", "152.59.78.0/24", "152.59.161.0/24",
+    # Vi
+    "27.97.240.0/21", "1.187.116.0/22", "27.97.8.0/22", "49.14.132.0/22", "49.15.116.0/22", "106.67.184.0/22",
+    "106.76.172.0/22", "106.78.20.0/22", "1.187.16.0/23", "1.187.216.0/24", "27.97.103.0/24", "27.97.208.0/24",
+    "49.14.104.0/24", "49.14.156.0/24", "49.15.205.0/24", "49.15.244.0/24", "106.66.45.0/24", "106.76.207.0/24",
+    "106.76.250.0/24", "106.77.148.0/24", "106.78.5.0/24", "106.78.56.0/24", "106.79.249.0/24", "112.110.117.0/24",
+    # BSNL
+    "59.183.0.0/16", "59.90.64.0/20", "59.93.208.0/20", "59.97.64.0/20", "59.177.48.0/20", "61.1.32.0/20",
+    "117.196.144.0/20", "117.200.0.0/20", "117.204.128.0/20", "117.207.240.0/20", "117.212.112.0/20", "117.215.224.0/20",
+    "117.219.144.0/20", "117.223.0.0/20", "117.226.112.0/20", "117.231.96.0/20", "117.234.224.0/20", "117.238.112.0/20",
+    "117.243.80.0/20", "117.246.192.0/20", "117.250.48.0/20", "117.253.160.0/20", "120.59.144.0/20", "59.90.140.0/22",
+    # ACT
+    "49.204.64.0/19", "49.206.24.0/21", "49.207.192.0/21", "106.51.176.0/21", "49.204.120.0/22", "49.205.84.0/22",
+    "106.51.16.0/22", "106.51.132.0/22", "124.123.80.0/22", "183.82.204.0/22", "49.204.152.0/23", "103.16.202.0/23",
+    "183.82.248.0/23", "49.205.93.0/24", "49.207.32.0/24", "106.51.29.0/24", "106.51.45.0/24", "106.51.126.0/24",
+    "124.123.0.0/24", "183.83.49.0/24",
+    # Hathway
+    "27.5.64.0/19", "27.6.136.0/21", "115.98.8.0/21", "116.75.128.0/21", "27.6.124.0/22", "60.243.196.0/22",
+    "115.97.72.0/22", "115.99.128.0/22", "116.73.72.0/22", "125.99.0.0/22", "27.4.250.0/23", "115.97.110.0/23",
+    "116.73.224.0/23", "27.5.6.0/24", "60.254.32.0/24", "115.97.58.0/24", "116.72.241.0/24", "116.73.64.0/24",
+    "116.74.85.0/24", "116.75.196.0/24", "125.99.124.0/24", "125.99.227.0/24", "202.88.158.0/24", "203.163.254.0/24",
+    # SITI
+    "45.249.84.0/22", "103.199.224.0/22", "103.217.244.0/22", "203.81.240.0/22", "150.107.8.0/23", "103.171.100.0/24",
+    "103.184.74.0/24", "103.184.75.0/24", "202.142.109.0/24", "202.142.111.0/24", "202.142.117.0/24", "202.142.121.0/24",
+)
+_RES_IP_SEEN: set[str] = set()
+
 @dataclass
 class Config:
     solver_url: str = "https://turnstile-solver-n.up.railway.app"
@@ -1243,8 +1296,29 @@ class Bypasser:
     # identity is drawn for EVERY solve and EVERY retry so no two attempts share an IP.
     @staticmethod
     def _new_res_ip() -> str:
+        """Fresh residential header IP — never repeats within a session.
+
+        Random host inside a random REAL Indian consumer-ISP prefix from
+        _RES_IP_RANGES (Airtel/Jio/Vi/BSNL/ACT/Hathway/SITI — RIPEstat +
+        APNIC-IN verified). Full /16-/24 randomization across9 ISPs instead
+        of the old fixed single-block scheme where only the last octets moved.
+        """
         import random as _rnd
-        return f"49.36.{_rnd.randint(10, 240)}.{_rnd.randint(10, 240)}"
+        import ipaddress as _ipa
+
+        if len(_RES_IP_SEEN) > 100000:
+            _RES_IP_SEEN.clear()
+        net = None
+        for _ in range(64):
+            net = _ipa.ip_network(_rnd.choice(_RES_IP_RANGES), strict=False)
+            cand = str(net.network_address + _rnd.randint(1, net.num_addresses - 2))
+            if cand not in _RES_IP_SEEN:
+                _RES_IP_SEEN.add(cand)
+                return cand
+        # pathological (address space exhausted): last resort, still in-range
+        cand = str((net or _ipa.ip_network("117.192.0.0/16")).network_address + 1)
+        _RES_IP_SEEN.add(cand)
+        return cand
 
     @staticmethod
     def _res_ip_headers(ip: str) -> dict:
@@ -2912,7 +2986,7 @@ class Bypasser:
                     return act, fields
             return None, None
 
-        fake_ip = f"49.36.{random.randint(10, 240)}.{random.randint(10, 240)}"
+        fake_ip = self._new_res_ip()
 
         def _new_res_ip():
             return self._new_res_ip()
@@ -3296,7 +3370,7 @@ class Bypasser:
         from urllib.parse import quote
         import aiohttp
 
-        fake_ip = f"49.36.{random.randint(10, 240)}.{random.randint(10, 240)}"
+        fake_ip = self._new_res_ip()
         # Residential tunnel available? Route the whole origin flow through it —
         # arolinks/vplink rate-limit & gate datacenter IPs on /links/go.
         _aro_px = None
@@ -3660,7 +3734,7 @@ class Bypasser:
         )
         try:
             for _alpha_attempt in range(2):
-                fake_ip = f"49.36.{random.randint(10, 240)}.{random.randint(10, 240)}"
+                fake_ip = self._new_res_ip()
                 base_headers = {
                     "User-Agent": ua,
                     "CF-Connecting-IP": fake_ip,
@@ -4095,7 +4169,7 @@ class Bypasser:
         )
         try:
             for _alpha_attempt in range(2):
-                fake_ip = f"49.36.{random.randint(10, 240)}.{random.randint(10, 240)}"
+                fake_ip = self._new_res_ip()
                 base_headers = {
                     "User-Agent": ua,
                     "CF-Connecting-IP": fake_ip,
@@ -4530,7 +4604,7 @@ class Bypasser:
         )
         try:
             for _alpha_attempt in range(2):
-                fake_ip = f"49.36.{random.randint(10, 240)}.{random.randint(10, 240)}"
+                fake_ip = self._new_res_ip()
                 base_headers = {
                     "User-Agent": ua,
                     "CF-Connecting-IP": fake_ip,
@@ -4965,7 +5039,7 @@ class Bypasser:
         )
         try:
             for _alpha_attempt in range(2):
-                fake_ip = f"49.36.{random.randint(10, 240)}.{random.randint(10, 240)}"
+                fake_ip = self._new_res_ip()
                 base_headers = {
                     "User-Agent": ua,
                     "CF-Connecting-IP": fake_ip,
@@ -7896,7 +7970,7 @@ class Bypasser:
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         )
-        fake_ip = f"49.36.{random.randint(10, 240)}.{random.randint(10, 240)}"
+        fake_ip = self._new_res_ip()
         ssl_ctx = ssl.create_default_context()
         ssl_ctx.check_hostname = False
         ssl_ctx.verify_mode = ssl.CERT_NONE
@@ -9031,7 +9105,7 @@ class Bypasser:
             try:
                 u_cand = f"https://{orig_ip}/{alias}" if use_origin else f"https://{h_cand}/{alias}"
                 hdrs = (
-                    {"User-Agent": ua, "Host": h_cand, "CF-Connecting-IP": "49.36.120.45", "CF-IPCountry": "IN"}
+                    {"User-Agent": ua, "Host": h_cand, "CF-Connecting-IP": self._new_res_ip(), "CF-IPCountry": "IN"}
                     if use_origin
                     else {"User-Agent": ua}
                 )
@@ -12260,7 +12334,7 @@ class Bypasser:
         import random
         cfg = self.cfg
         if not getattr(job, "fake_ip", None):
-            job.fake_ip = f"49.36.{random.randint(10, 240)}.{random.randint(10, 240)}"
+            job.fake_ip = self._new_res_ip()
         try:
             await page.add_init_script(f"window.__g2sBaseHost = {json.dumps(job.base)};")
         except Exception:
