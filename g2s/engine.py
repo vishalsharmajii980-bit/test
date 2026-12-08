@@ -1323,9 +1323,14 @@ class Bypasser:
     @staticmethod
     def _res_ip_headers(ip: str) -> dict:
         return {
+            # NOTE: CF edge REJECTS inbound CF-Connecting-IP (error1000,
+            # documented) — CF-edge zones must pop it (see liteshort _hdr).
             "CF-Connecting-IP": ip,
             "X-Forwarded-For": ip,
             "X-Real-IP": ip,
+            # True-Client-IP passes the CF edge untouched (live-verified200)
+            # and some origins read it — extra identity channel, same fake IP.
+            "True-Client-IP": ip,
             "CF-IPCountry": "IN",
         }
 
@@ -3037,6 +3042,7 @@ class Bypasser:
             "CF-Connecting-IP": fake_ip,
             "X-Forwarded-For": fake_ip,
             "X-Real-IP": fake_ip,
+            "True-Client-IP": fake_ip,
             "CF-IPCountry": "IN",
         }
         try:
@@ -3055,7 +3061,8 @@ class Bypasser:
                 for _ip_try in range(4):
                     _pxh = {
                         "CF-Connecting-IP": _res_ip, "X-Forwarded-For": _res_ip,
-                        "X-Real-IP": _res_ip, "CF-IPCountry": "IN",
+                        "X-Real-IP": _res_ip, "True-Client-IP": _res_ip,
+                        "CF-IPCountry": "IN",
                     }
                     job.log(f"Opening {g2s_url}" + (f" (residential identity {_res_ip})" if _ip_try else f" (residential identity {_res_ip})"))
                     try:
@@ -3138,7 +3145,8 @@ class Bypasser:
                 # /links/go POST is rejected if the identity changes mid-chain.
                 _px_headers = {
                     "CF-Connecting-IP": _res_ip, "X-Forwarded-For": _res_ip,
-                    "X-Real-IP": _res_ip, "CF-IPCountry": "IN",
+                    "X-Real-IP": _res_ip, "True-Client-IP": _res_ip,
+                    "CF-IPCountry": "IN",
                 }
                 base_headers.update(_px_headers)
 
@@ -5931,6 +5939,7 @@ class Bypasser:
             "CF-Connecting-IP": fake_ip,
             "X-Forwarded-For": fake_ip,
             "X-Real-IP": fake_ip,
+            "True-Client-IP": fake_ip,
             "CF-IPCountry": "IN",
         }
         jar = aiohttp.CookieJar(unsafe=True)
