@@ -630,17 +630,24 @@ class TurnstileSolver:
                 f"Turnstile solve failed (remote={last_err}, local={local_exc})"
             ) from local_exc
 
-    async def solve_challenge(self, siteurl: str, timeout: int | None = None) -> dict:
+    async def solve_challenge(
+        self, siteurl: str, timeout: int | None = None, proxy: str | None = None
+    ) -> dict:
         """Clear Cloudflare "Just a moment..." via remote POST /solve-challenge.
 
         Returns dict with keys: url, title, user_agent, cookies (list), html, elapsed.
         Raises SolverError on failure. Requires self.base (e.g. turnstile-solver-n.up.railway.app).
+        proxy: optional http(s)/socks5://host:port — the solver opens a
+        short-lived browser THROUGH that exit so cf_clearance is bound to the
+        SAME egress the caller fetches with (fresh IP per solve).
         """
         if not self.base:
             raise SolverError("solve_challenge requires remote solver_url")
         to = int(timeout or max(self.timeout, 45))
         to = max(15, min(to, 120))
         body = {"siteurl": siteurl, "timeout": to}
+        if proxy:
+            body["proxy"] = str(proxy).strip()
         last_err: Exception | None = None
         for attempt in range(2):
             try:

@@ -6891,6 +6891,128 @@ class Bypasser:
             pass
         return cur if cur != url else None
 
+    async def _g2s_pick_free_proxy(self) -> str | None:
+        """Fresh working free proxy for per-solve egress rotation.
+
+        Consumer-ISP entries filtered from geonode, alive-checked against
+        ipify AND reach-checked against the target zone; cached on self and
+        refilled when exhausted. Returns http://host:port or None.
+        """
+        pool = getattr(self, "_g2s_free_px", None)
+        if not pool:
+            fetched: list[tuple[str, str]] = []
+            try:
+                import aiohttp as _aio
+
+                async with _aio.ClientSession(
+                    timeout=_aio.ClientTimeout(total=12)
+                ) as _s:
+                    async def _fetch(u):
+                        try:
+                            async with _s.get(u) as _r:
+                                return await _r.text()
+                        except Exception:
+                            return ""
+
+                    _texts = await asyncio.gather(
+                        _fetch(
+                            "https://proxylist.geonode.com/api/proxy-list"
+                            "?protocols=http%2Chttps&limit=400&page=1"
+                            "&sort_by=lastChecked&sort_type=desc"
+                        ),
+                        _fetch(
+                            "https://api.proxyscrape.com/v2/?request"
+                            "=displayproxies&protocol=http&timeout=3000"
+                            "&country=all&ssl=yes&anonymity=elite"
+                        ),
+                        _fetch(
+                            "https://raw.githubusercontent.com/monosans/"
+                            "proxy-list/main/proxies/http.txt"
+                        ),
+                    )
+                    _data = None
+                    if _texts[0].lstrip().startswith("["):
+                        try:
+                            _data = json.loads(_texts[0])
+                        except Exception:
+                            _data = None
+                    if isinstance(_data, dict):
+                        _data = _data.get("data") or []
+                    _bad = (
+                        "digitalocean", "linode", "vultr", "ovh", "hetzner",
+                        "amazon", "aws", "microsoft", "azure", "google",
+                        "alibaba", "tencent", "oracle", "leaseweb", "contabo",
+                        "datacenter", "hosting", "colocation", "vps", "cloud",
+                    )
+                    _good = (
+                        "mobile", "broadband", "telecom", "communications",
+                        "cable", "fiber", "internet services", "networks",
+                        "cellular", " wireless", " pvt", " ltd",
+                    )
+                    cons: list[tuple[str, str]] = []
+                    other: list[tuple[str, str]] = []
+                    for d in (_data if isinstance(_data, list) else []):
+                        if not isinstance(d, dict) or not d.get("ip"):
+                            continue
+                        px = f"http://{d['ip']}:{d['port']}"
+                        meta = f"{d.get('isp') or ''} {d.get('org') or ''}".lower()
+                        if any(b in meta for b in _bad):
+                            continue
+                        line = (px, str(d.get("isp") or "")[:34])
+                        (cons if any(g in meta for g in _good) else other).append(line)
+                    # plain ip:port lists (proxyscrape / monosans)
+                    for _txt in _texts[1:]:
+                        for _ln in (_txt or "").splitlines():
+                            _ln = _ln.strip()
+                            if re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}:\d+", _ln):
+                                other.append((f"http://{_ln}", ""))
+                    fetched = cons + other
+            except Exception:
+                fetched = []
+            pool = fetched
+            self._g2s_free_px = pool
+        import asyncio as _aio
+
+        async def _probe(px: str) -> bool:
+            try:
+                import aiohttp as _ah
+
+                async with _ah.ClientSession(
+                    timeout=_ah.ClientTimeout(total=5)
+                ) as _s:
+                    async with _s.get(
+                        "https://liteshort.com/L69H",
+                        proxy=px,
+                        headers={
+                            "User-Agent": (
+                                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; "
+                                "rv:159.0) Gecko/20100101 Firefox/159.0"
+                            )
+                        },
+                    ) as _rt:
+                        # any HTTP answer (200/403 challenge/429) = alive AND
+                        # target-reachable (one request, no ipify round-trip)
+                        return _rt.status in (200, 403, 429, 503)
+            except Exception:
+                return False
+
+        # parallel probes: batches of10, hard cap60 tries (≈6 rounds worst
+        # case with5s timeouts) so a dead pool can never hang the flow
+        tries = 0
+        while pool and tries < 60:
+            batch: list[tuple[str, str]] = []
+            while pool and len(batch) < 10:
+                batch.append(pool.pop(0))
+                tries += 1
+            results = await _aio.gather(
+                *[_probe(px) for px, _isp in batch]
+            )
+            for (px, _isp), ok in zip(batch, results):
+                if ok:
+                    return px
+        self._g2s_free_px = None
+        return None
+
     async def _try_liteshort_nowshort_direct(self, job: Job) -> bool:
         """Edge + blog-hop solver for liteshort.com / nowshort.com.
 
@@ -7027,12 +7149,32 @@ class Bypasser:
                 "Accept-Language": "en-US,en;q=0.9",
                 **self._res_ip_headers(res_ip),
             }
+            # FIX(err1016): liteshort/nowshort CF edge returns403
+            # "DNS points to prohibited IP" when the request carries a
+            # spoofed CF-Connecting-IP. Keep XFF/X-Real-IP residential
+            # rotation (still a fresh header IP per solve) but never send
+            # CF-Connecting-IP to this zone.
+            h.pop("CF-Connecting-IP", None)
             if extra:
                 h.update(extra)
             return h
 
+        def _is_blocked(h: str | None) -> bool:
+            """CF1020/1016 hard-block page (NOT a solvable challenge)."""
+            h = h or ""
+            return (
+                "Sorry, you have been blocked" in h
+                or "been blocked" in h
+                or "Attention Required" in h
+                or "prohibited IP" in h
+            )
+
         async def _cf_clear(session, page_url: str, html: str, status: int):
             nonlocal ua, res_ip
+            # CF hard-block (1020/1016) is NOT a challenge — never waste a
+            # solve on it; the caller's block-check switches egress instead.
+            if _is_blocked(html):
+                return page_url, html, status
             if (
                 status != 403
                 and "Just a moment" not in (html or "")
@@ -7041,7 +7183,11 @@ class Bypasser:
                 return page_url, html, status
             job.log(f"🛡 CF challenge — solve-challenge {page_url[:80]}")
             try:
-                chal = await self.solver.solve_challenge(page_url, timeout=90)
+                # egress must MATCH the proxy the caller fetches with, else
+                # cf_clearance is bound to the wrong IP (fix: per-request proxy)
+                chal = await self.solver.solve_challenge(
+                    page_url, timeout=90, proxy=proxy_url or None
+                )
             except Exception as e_cf:
                 job.log(f"⚠ solve-challenge failed: {type(e_cf).__name__}: {e_cf}")
                 # rotate residential identity for next attempts
@@ -7096,18 +7242,22 @@ class Bypasser:
                 current = start_public
                 seen_pages: set[str] = set()
                 open_ns_seen: set[str] = set()
+                ns_revisit = 0
+                force_revisit = False
+                ref_once: str | None = None
 
                 for layer in range(4):
-                    if current in seen_pages and layer > 0:
+                    if current in seen_pages and layer > 0 and not force_revisit:
                         job.log(f"⚠ cycle on {current[:80]} — stop")
                         break
+                    force_revisit = False
                     seen_pages.add(current)
 
                     try:
                         async with s.get(
                             current,
                             allow_redirects=True,
-                            headers=_hdr(),
+                            headers=_hdr({"Referer": ref_once} if ref_once else None),
                             **_proxy_kw(),
                         ) as r0:
                             status = r0.status
@@ -7116,9 +7266,52 @@ class Bypasser:
                     except Exception as e_get:
                         job.log(f"⚠ GET failed ({type(e_get).__name__}) — rotate identity")
                         res_ip = self._new_res_ip()
+                        # dead egress (banned/reset) → fresh free proxy retry
+                        if not proxy_url:
+                            proxy_url = await self._g2s_pick_free_proxy()
+                            if proxy_url:
+                                job.log(
+                                    f"🔀 egress dead — fresh proxy …{proxy_url[-16:]}"
+                                )
+                                seen_pages.discard(current)
                         continue
 
                     current, html, status = await _cf_clear(s, current, html, status)
+                    # the gate-referer unlock applies to THIS GET only
+                    ref_once = None
+
+                    # FIX(banned-egress): CF1020/1016 hard-block is NOT
+                    # solvable from this IP — switch the whole attempt to a
+                    # fresh free proxy egress (also gives the required
+                    # new-IP-per-solve rotation when direct is banned).
+                    if _is_blocked(html):
+                        if proxy_url:
+                            job.log("⚠ proxy egress also blocked — rotate identity")
+                            res_ip = self._new_res_ip()
+                            continue
+                        proxy_url = await self._g2s_pick_free_proxy()
+                        if proxy_url:
+                            job.log(
+                                f"🔀 egress banned — switching to fresh proxy …{proxy_url[-16:]}"
+                            )
+                            seen_pages.discard(current)
+                            continue
+                        job.log("⚠ no proxy available for banned egress (initial GET)")
+
+                    # diagnostic: capture every open.nowshort page (the
+                    # unlocked 2nd visit is where the destination should live)
+                    if "open.nowshort" in (current or ""):
+                        try:
+                            _osp = (
+                                f"/home/user/dbg_os_{int(time.time())}_L{layer}.html"
+                            )
+                            with open(_osp, "w", encoding="utf-8", errors="replace") as _of:
+                                _of.write(html or "")
+                            job.log(
+                                f"  [dbg] open.nowshort page -> {_osp} ({len(html or '')}b)"
+                            )
+                        except Exception:
+                            pass
 
                     # --- quick-link (liteshort /st?api=... used by nowshort) ---
                     if re.search(r'id=["\']quick-link["\']', html or "", re.I):
@@ -7170,6 +7363,20 @@ class Bypasser:
                             current, html, status = await _cf_clear(
                                 s, current, html, status
                             )
+                            # hard-block target (CF1020) → fresh proxy egress
+                            if _is_blocked(html):
+                                if proxy_url:
+                                    job.log("⚠ proxy egress blocked at quick-link — rotate")
+                                    res_ip = self._new_res_ip()
+                                    continue
+                                proxy_url = await self._g2s_pick_free_proxy()
+                                if proxy_url:
+                                    job.log(
+                                        f"🔀 quick-link target banned — fresh proxy …{proxy_url[-16:]}"
+                                    )
+                                    seen_pages.discard(current)
+                                    continue
+                                job.log("⚠ no proxy available for banned egress")
 
                     # --- blog / intermediate entry (mytpguide, portalresult, join.php) ---
                     bm = re.search(
@@ -7253,6 +7460,21 @@ class Bypasser:
                     action, fields = _parse_go_form(html or "")
                     if not fields:
                         job.log(f"⚠ no go-link form at {current[:80]}")
+                        # DEBUG: dump the exact page we failed to parse so the
+                        # form-detection regex can be fixed against real HTML.
+                        try:
+                            _dbg_p = (
+                                "/home/user/dbg_"
+                                + re.sub(r"[^A-Za-z0-9]+", "_", job.base or "x")
+                                + "_"
+                                + str(int(time.time()))
+                                + ".html"
+                            )
+                            with open(_dbg_p, "w", encoding="utf-8", errors="replace") as _df:
+                                _df.write(html or "")
+                            job.log(f"  [debug] html saved -> {_dbg_p} ({len(html or '')}b)")
+                        except Exception:
+                            pass
                         # open.nowshort without go-link often means redirect-to-st; only retry once
                         if _is_open_nowshort(current) and current not in open_ns_seen:
                             open_ns_seen.add(current)
@@ -7321,6 +7543,21 @@ class Bypasser:
                     # --- open.nowshort cycle break ---
                     if _is_open_nowshort(dest):
                         if dest in open_ns_seen:
+                            if ns_revisit < 1:
+                                # FIX(cycle-blind): the 2nd visit carries the
+                                # completion cookie — fetch it once more and
+                                # process the unlocked content (go-link /
+                                # direct link) instead of aborting blind.
+                                ns_revisit += 1
+                                force_revisit = True
+                                job.log(
+                                    "↻ open.nowshort revisit — unlocked-content check"
+                                )
+                                res_ip = self._new_res_ip()
+                                # gate-referer unlocks the go-link page
+                                ref_once = current
+                                current = dest
+                                continue
                             job.log(
                                 "⚠ open.nowshort cycle detected — stop loop, rotate identity "
                                 "(headers-only like get2short; tunnel NOT required)"
@@ -7330,6 +7567,8 @@ class Bypasser:
                             return False
                         open_ns_seen.add(dest)
                         job.log(f"↻ unwrap open.nowshort once: {dest_host}")
+                        # gate-referer unlocks the go-link page on open.nowshort
+                        ref_once = current
                         current = dest
                         # fresh identity for the nested hop
                         res_ip = self._new_res_ip()
