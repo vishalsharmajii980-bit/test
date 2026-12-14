@@ -2424,6 +2424,22 @@ class TelegramBot:
             )
             return False
 
+        # LOOP MODE: every cycle must leave through a NEW IP. Take a fresh proxy for THIS link
+        # before the resolve touches the shared browser pool (otherwise two links in a row can
+        # ride the same exit IP, which get2short then temp-blocks: "refusing this IP").
+        try:
+            bp = getattr(self, "bypasser", None)
+            if bp is not None and hasattr(bp, "_g2s_ensure_own_exit"):
+                def _loop_log(m, _url=url):
+                    try:
+                        self.db.add_system_log(
+                            f"[loop] {m} -> {_url[:80]}", level="INFO", component="loop"
+                        )
+                    except Exception:
+                        pass
+                await bp._g2s_ensure_own_exit(key=url, log=_loop_log)
+        except Exception:
+            pass
         try:
             res = await self.resolve_fn(
                 url,

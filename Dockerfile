@@ -62,6 +62,11 @@ RUN curl -sSL "https://huggingface.co/1simo/recaptcha-classification-57k-224/res
 # App source
 COPY . .
 
+# Build-time guard: never ship a release with a referenced module missing.
+# (v2026.12.13 shipped without g2s/lite_http.py and every get2short link fell back to the
+#  40-600s browser path with `lite_http unavailable (ModuleNotFoundError)`.)
+RUN python -c "import g2s.engine, g2s.bot, g2s.db, g2s.solver, g2s.code_sync, g2s.lite_http, g2s.__init__ as p; print('module guard OK', p.__version__)"
+
 # Writable sibling dirs for multi-worker browser pool
 RUN mkdir -p /app/profile /app/debug \
         /tmp/g2s-profile-w0 /tmp/g2s-profile-w1 /tmp/g2s-profile-w2 /tmp/g2s-profile-w3 \

@@ -29,6 +29,8 @@ import aiohttp
 
 TRACKED_FILES = [
     "g2s/engine.py",
+    "g2s/lite_http.py",
+    "g2s/__init__.py",
     "g2s/scripts.py",
     "g2s/bot.py",
     "g2s/db.py",
@@ -171,6 +173,14 @@ class CodeSyncManager:
                         # Feature markers: if deploy image has fixes Mongo snapshot lacks,
                         # keep container file and push UP to Mongo (stops Anti-Rollback wipe).
                         _FEATURE_MARKERS = {
+                            "g2s/lite_http.py": (
+                                "solve_get2short",
+                                "protection-browser-check",
+                            ),
+                            "g2s/__init__.py": (
+                                "iter_modules",
+                                "lite_http",
+                            ),
                             "g2s/engine.py": (
                                 "FreeShare blocked datacenter",
                                 "handing off to browser/tunnel",
@@ -395,7 +405,10 @@ class CodeSyncManager:
                             from . import engine as _eng
                             _eng.set_dynamic_rules(dyn_r)
                         req_restart_ts = _to_ts(s_doc.get("remote_restart_ts"))
-                        if req_restart_ts > self._last_restart_ack_ts:
+                        # A restart trigger stored in MongoDB is one-shot: ack it once ever, not
+                        # once per boot (otherwise the bot answers every caller with a restart).
+                        _persisted_ack = _to_ts(s_doc.get("remote_restart_ack_ts"))
+                        if req_restart_ts > max(self._last_restart_ack_ts, _persisted_ack):
                             self._last_restart_ack_ts = max(time.time(), req_restart_ts)
                             await self.db.db.settings.update_one(
                                 {"_id": s_doc.get("_id", "global")},

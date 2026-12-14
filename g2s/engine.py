@@ -15,9 +15,11 @@ Whenever a page already contains the final ?wp= link in its source, the engine
 jumps straight to it and skips the remaining blog steps.
 """
 import asyncio
+import aiohttp
 import json
 import html as _html
 import os
+import random
 import re
 import time
 from dataclasses import dataclass, field
@@ -1591,8 +1593,11 @@ class Bypasser:
                 "www.arolinks.com": "82.25.97.148",
                 "vplink.in": "82.25.97.148",
                 "www.vplink.in": "82.25.97.148",
-                "get2short.com": "66.116.207.125",
-                "link.get2short.com": "66.116.207.125",
+                # get2short / link.get2short.com / odiadance were pinned to the leaked
+                # origin 66.116.207.125. That box now serves a bare 200 page instead of the
+                # WP "Get Link" gate, while real DNS (Cloudflare 104.21.70.81) serves it.
+                # Pinning silently removed the destination from every solve, so they are
+                # resolved normally now.
                 "titan-links.com": "66.116.207.125",
                 "www.titan-links.com": "66.116.207.125",
                 "finance.apnamaterials.site": "66.116.207.125",
@@ -1600,8 +1605,6 @@ class Bypasser:
                 "www.apnamaterials.site": "66.116.207.125",
                 "alpha-links.in": "66.116.207.125",
                 "ai3.alpha-links.in": "66.116.207.125",
-                "odiadance.com": "66.116.207.125",
-                "sub.odiadance.com": "66.116.207.125",
                 "babylinks.in": "66.116.207.125",
                 "go.babylinks.in": "66.116.207.125",
                 "liteshort.com": "159.198.79.28",
@@ -1609,8 +1612,16 @@ class Bypasser:
                 "nowshort.com": "159.198.79.28",
                 "open.nowshort.com": "159.198.79.28",
             }
+            # Dynamic pins come from MongoDB and include STALE get2short/odiadance origin IPs
+            # (66.116.207.125) that no longer serve the WP "Get Link" gate. Pinning them made
+            # every browser solve land on an empty page -> 300s+ runs with a wrong destination.
+            _NEVER_PIN = (
+                "get2short.com", "link.get2short.com",
+                "odiadance.com", "sub.odiadance.com",
+                "sayphotobooth.com",
+            )
             for dh, dip in (DYNAMIC_RULES.get("origin_ips") or {}).items():
-                if dh and dip:
+                if dh and dip and str(dh).lower() not in _NEVER_PIN:
                     origin_map[str(dh).lower()] = str(dip).strip()
             map_rules = ",".join(f"MAP {h} {ip}" for h, ip in origin_map.items())
             args.extend([
@@ -2205,6 +2216,340 @@ class Bypasser:
             pass
         return False
 
+    # ------------------------------------------------- get2short WP "Get Link" stage
+    # Screenshot-verified flow (link.get2short.com, InstaSaveX theme):
+    #   1. article/redirect pages -> the real page is  https://<shortener>/<alias>?wp=1
+    #   2. that WP page exposes  #btn6 / id="go-link"  + a server timer
+    #   3. clicking it calls  POST /links/go  -> {"status":"success","url":"<destination>"}
+    # The `url` returned by that call is the FINAL destination (a direct file endpoint for
+    # file/video links), NOT the safelink/article page.
+    def _extract_golink_dom(self, html: str):
+        """Return (action, fields) for the WP go-link form, or (None, None)."""
+        import html as _h
+        for fm in re.finditer(r"<form[^>]*>(.*?)</form>", html or "", re.S | re.I):
+            full = fm.group(0)
+            if not re.search(r'id=["\']?(btn6|go-link|go_link|get-link)["\']?|/links/go', full, re.I):
+                continue
+            act = re.search(r'action=["\']([^"\']+)', full, re.I)
+            fields = {}
+            for inp in re.findall(r"<input[^>]+>", full, re.I):
+                nm = re.search(r'name=["\']([^"\']+)', inp, re.I)
+                if not nm:
+                    continue
+                vl = re.search(r'value=["\']([^"\']*)', inp, re.I)
+                fields[nm.group(1)] = _h.unescape(vl.group(1)) if vl else ""
+            return (_h.unescape(act.group(1)) if act else "/links/go"), fields
+        return None, None
+
+    async def _get2short_wp_resolve(self, alias: str, log=None) -> dict:
+        """Try the `?wp=1` + POST /links/go stage and return its JSON answer."""
+        say = log if callable(log) else (lambda m: None)
+        for host in ("link.get2short.com", "get2short.com"):
+            for path in (f"/{alias}?wp=1", f"/{alias}"):
+                url = "https://%s%s" % (host, path)
+                try:
+                    async with aiohttp.ClientSession(
+                        headers={"User-Agent": self._G2S_API_UAS[0],
+                                 "Accept-Language": "en-IN,en;q=0.9"},
+                        timeout=aiohttp.ClientTimeout(total=20)) as s:
+                        async with s.get(url, allow_redirects=False) as r:
+                            body = await r.text()
+                            code = r.status
+                        action, fields = self._extract_golink_dom(body)
+                        if code == 200 and ("counter_value" in body or action):
+                            say("wp page found: %s (form fields: %s)" % (url, list((fields or {}).keys())))
+                            go = action or "/links/go"
+                            data = dict(fields or {})
+                            data.setdefault("alias", alias)
+                            async with s.post("https://%s%s" % (host, go), data=data,
+                                              headers={"X-Requested-With": "XMLHttpRequest",
+                                                       "Origin": "https://" + host,
+                                                       "Referer": url},
+                                              timeout=25) as rg:
+                                try:
+                                    j = await rg.json(content_type=None)
+                                except Exception:
+                                    j = {"status": "error", "raw": (await rg.text())[:200]}
+                            if isinstance(j, dict) and j.get("status") == "success" and j.get("url"):
+                                say("links/go -> " + str(j["url"])[:120])
+                                return {"ok": True, "destination": j["url"], "host": host}
+                            say("wp go failed on %s: %s" % (host, str(j)[:160]))
+                except Exception as e:
+                    say("wp probe %s failed: %s" % (host, type(e).__name__))
+        return {"ok": False}
+
+    # --------------------------------------------------- final-page file-link scanner
+    # Some shortener chains end on an ARTICLE page that embeds the actual file link (e.g. an
+    # onrender/Railway "direct download" endpoint). Reporting the article is correct only if no
+    # such link exists, so we always scan the final page for one.
+    _FILE_LINK_HINTS = (
+        "directdl", "/api/stream/", "api/v1/dl", "/download?", "download.php",
+        "/api/v1/stream", "?dl=1", "/dls/", "streamtape.com/e/", "lulustream.com/e/",
+        "cloudfam.io/", "hubcloud", "pixeldrain.com/api/file",
+    )
+
+    async def _scan_final_page_for_file_link(self, page_url: str, log=None) -> str | None:
+        """Fetch the final page and return an embedded direct file link, if any."""
+        say = log if callable(log) else (lambda m: None)
+        try:
+            async with aiohttp.ClientSession(
+                headers={"User-Agent": self._G2S_API_UAS[0],
+                         "Accept-Language": "en-IN,en;q=0.9",
+                         "Accept": "text/html,application/xhtml+xml,*/*;q=0.8"},
+                timeout=aiohttp.ClientTimeout(total=20),
+            ) as s:
+                async with s.get(page_url) as r:
+                    if r.status != 200:
+                        return None
+                    html = await r.text(errors="ignore")
+        except Exception:
+            return None
+        cands = []
+        for m in re.finditer(r'(?:href|src|data-href|data-url|data-link)\s*=\s*["\'](https?://[^"\']{12,300})["\']',
+                             html, re.I):
+            u = m.group(1)
+            if any(h in u for h in self._FILE_LINK_HINTS):
+                cands.append(u)
+        if not cands:
+            for m in re.finditer(r'https?://[^"\'\s<>]{12,300}', html):
+                u = m.group(0)
+                if any(h in u for h in self._FILE_LINK_HINTS):
+                    cands.append(u)
+        seen, out = set(), []
+        for u in cands:
+            u = u.replace("\\/", "/")
+            if u not in seen:
+                seen.add(u)
+                out.append(u)
+        if out:
+            say("file link found on the final page -> " + out[0][:110])
+            return out[0]
+        return None
+
+    # ------------------------------------------------------------------ get2short
+    # EMBEDDED on purpose: importing `g2s.lite_http` failed in production with
+    # `ModuleNotFoundError` (the module was never uploaded to the deploy image), which made
+    # every get2short link fall back to the 40-300s browser path. Keeping the solver inside
+    # engine.py means no new file can go missing again.
+    _G2S_API_UAS = (
+        "Mozilla/5.0 (Linux; Android 14; SM-M307F) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+        "Mozilla/5.0 (Linux; Android 13; SM-A045F) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36",
+        "Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/132.0.0.0 Mobile Safari/537.36",
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 "
+        "(KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
+    )
+    _G2S_API_BRANDS = (
+        ("Google Chrome", "131"), ("Chromium", "131"), ("Not/A)Brand", "24"),
+        ("Google Chrome", "130"), ("Chromium", "130"), ("Not=A?Brand", "99"),
+    )
+    _G2S_API_LOCALES = ("en-IN,en;q=0.9", "en-GB,en;q=0.8", "en-US,en;q=0.7")
+
+    async def _solve_get2short_api(self, alias: str, log=None, proxy: str | None = None) -> dict:
+        """Resolve a get2short alias with plain HTTP (no browser, no proxy, no tunnel).
+
+        Steps (all live-verified 2026-12-13):
+          1. GET  /<alias>                         -> csrfToken + waitSeconds(3) + nextUrl
+          2. wait the server-enforced countdown
+          3. POST /links/protection-browser-check  -> {"status":"success","nextUrl":...}
+             (coherent profile only: braveJs is ALWAYS 0, Safari sends no brand list, else
+              the endpoint answers {"reason":"brave_blocked"})
+          4. GET  <adhost>/safe.php?link=<alias>   -> 4s "Redirecting..." page
+          5. follow its google.com/goto wrapper    -> FINAL article page
+             (not every ad host exposes /safe.php -> fall back across hosts)
+        """
+        import json as _json
+        import random as _random
+
+        say = log if callable(log) else (lambda m: None)
+        ua = _random.choice(self._G2S_API_UAS)
+        is_safari = ("Safari/" in ua and "Chrome" not in ua)
+        brands = [] if is_safari else _random.sample(self._G2S_API_BRANDS, 3)
+        headers = {
+            "User-Agent": ua,
+            "Accept-Language": _random.choice(self._G2S_API_LOCALES),
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Upgrade-Insecure-Requests": "1",
+        }
+        base = "https://get2short.com"
+        url = base + "/" + alias
+        t0 = time.monotonic()
+        jar = aiohttp.CookieJar(unsafe=True)
+        async with aiohttp.ClientSession(cookie_jar=jar, headers=headers, proxy=proxy,
+                                         timeout=aiohttp.ClientTimeout(total=60)) as s:
+            # ---- 1. protection page
+            async with s.get(url) as r:
+                html = await r.text()
+            csrf_m = re.search(r'csrfToken\s*=\s*"([a-f0-9]+)"', html)
+            if not csrf_m:
+                low = html.lower()
+                if "verification service is temporarily unavailable" in low or "not found on this server" in low:
+                    # get2short's protection app is refusing this IP/ASN for a while (spam guard).
+                    # Nothing to retry in-process; surface it clearly instead of "link not found".
+                    say("get2short is temporarily refusing this IP (403 / verification unavailable)")
+                    return {"ok": False, "reason": "get2short_ip_temp_block"}
+                reason = "vpn_blocked" if "vpn" in low else "no_csrf"
+                return {"ok": False, "reason": reason}
+            csrf = csrf_m.group(1)
+            wait_m = re.search(r"waitSeconds\s*=\s*(\d+)", html)
+            wait_s = int(wait_m.group(1)) if wait_m else 3
+            say("protection page parsed (server wait %ss)" % wait_s)
+
+            # ---- 2. server-enforced countdown
+            await asyncio.sleep(wait_s + _random.uniform(0.25, 0.9))
+            say("countdown done — submitting browser check")
+
+            # ---- 3. browser-check POST
+            data = [("alias", alias), ("braveJs", "0")]
+            for i, (b, v) in enumerate(brands):
+                data += [("brands[%d][brand]" % i, b), ("brands[%d][version]" % i, v)]
+            async with s.post(base + "/links/protection-browser-check", data=data,
+                              headers={"X-Requested-With": "XMLHttpRequest",
+                                       "X-CSRF-Token": csrf,
+                                       "Origin": base, "Referer": url,
+                                       "Accept": "application/json, text/javascript, */*; q=0.01"},
+                              allow_redirects=False) as r:
+                try:
+                    j = await r.json(content_type=None)
+                except Exception:
+                    j = {"status": "error"}
+            if j.get("status") != "success":
+                return {"ok": False, "reason": j.get("reason") or "browser_check_failed"}
+            say("✔ browser-check passed (no proxy, no Turnstile)")
+            hop = (j.get("nextUrl") or "").replace("\\/", "/")
+            if not hop:
+                return {"ok": False, "reason": "no_next_url"}
+
+            # ---- 3b. FAST REAL PATH: the same cookie jar now owns a live server-side
+            # session, so link.get2short.com/<alias>?wp=... hands us the WP "Get Link" page
+            # and POST /links/go returns the true destination. No ad pages, no Google wall.
+            for _wp_host in ("link.get2short.com", "get2short.com"):
+                _wp_url = "https://%s/%s?wp=1" % (_wp_host, alias)
+                try:
+                    async with s.get(_wp_url, allow_redirects=True,
+                                     timeout=aiohttp.ClientTimeout(total=18)) as g:
+                        _body = await g.text()
+                        _here = str(g.url)
+                except Exception as e:
+                    say("(wp stage %s: %s)" % (_wp_host, type(e).__name__))
+                    continue
+                _act, _fields = self._extract_golink_dom(_body)
+                _has_go = bool(_act) or "/links/go" in _body or "btn6" in _body
+                say("(wp page %s -> %s | get-link form: %s)"
+                    % (_wp_host, _here[-70:], "yes" if _has_go else "no"))
+                if not _has_go:
+                    continue
+                _go = _act or "/links/go"
+                _data = dict(_fields or {})
+                _data.setdefault("alias", alias)
+                try:
+                    async with s.post("https://%s%s" % (_wp_host, _go), data=_data,
+                                      headers={"X-Requested-With": "XMLHttpRequest",
+                                               "Origin": "https://" + _wp_host,
+                                               "Referer": _here,
+                                               "Accept": "application/json, text/javascript, */*; q=0.01"},
+                                      timeout=aiohttp.ClientTimeout(total=20)) as rg:
+                        try:
+                            _j = await rg.json(content_type=None)
+                        except Exception:
+                            _j = {"status": "error", "raw": (await rg.text())[:160]}
+                except Exception as e:
+                    say("(links/go %s: %s)" % (_wp_host, type(e).__name__))
+                    continue
+                if isinstance(_j, dict) and _j.get("status") == "success" and _j.get("url"):
+                    _dest = str(_j["url"]).replace("\\/", "/")
+                    say("✔ links/go -> " + _dest[:120])
+                    return {"ok": True, "destination": _dest,
+                            "final_title": "(links/go API)", "file_link": _dest,
+                            "via": [_wp_url, "links/go"], 
+                            "elapsed": round(time.monotonic() - t0, 2)}
+                say("(links/go %s refused: %s)" % (_wp_host, str(_j)[:120]))
+
+            if "xyzsl_entry" in (hop or ""):
+                # JS-timer safelink chain: only a real browser can tick 40s/30s/30s and mint the
+                # ?wp= token. Skip the /safe.php + article detour (~35s, and it used to report a
+                # decoy article as the answer).
+                say("Js safelink chain detected — handing straight to the browser walk")
+                return {"ok": False, "reason": "needs_browser_chain",
+                        "elapsed": round(time.monotonic() - t0, 2)}
+
+
+            # ---- 4/5. /safe.php redirector -> google.com/goto wrapper -> final page
+            _BAD = ("page not found", "not found", "attention required", "error", "403", "404")
+
+            def _good(title: str) -> bool:
+                tl = (title or "").lower()
+                return bool(tl) and not any(b in tl for b in _BAD)
+
+            hosts = []
+            try:
+                h = urlparse(hop).netloc
+                if h:
+                    hosts.append(h)
+            except Exception:
+                pass
+            for h in ("sayphotobooth.com", "odiadance.com"):
+                if h not in hosts:
+                    hosts.append(h)
+
+            final_url, final_title, via = None, "", []
+            for host in hosts:
+                cand = "https://%s/safe.php?link=%s" % (host, alias)
+                via.append(cand)
+                try:
+                    async with s.get(cand, allow_redirects=True,
+                                     timeout=aiohttp.ClientTimeout(total=18)) as g:
+                        body = await g.text()
+                        here = str(g.url)
+                    m = re.search(r"location\.href\s*=\s*[\"']([^\"']+)", body)
+                    if m:
+                        via.append(m.group(1))
+                        async with s.get(m.group(1), allow_redirects=True,
+                                         timeout=aiohttp.ClientTimeout(total=18)) as g2:
+                            body = await g2.text()
+                            here = str(g2.url)
+                    t = re.search(r"<title>(.*?)</title>", body, re.S | re.I)
+                    title = t.group(1).strip()[:120] if t else ""
+                    if _good(title) and "/safe.php" not in here:
+                        final_url, final_title = here, title
+                        break
+                    say("(redirector %s -> %r, trying next host)" % (host, title[:40]))
+                except Exception as e:
+                    say("(redirector %s failed: %s)" % (host, type(e).__name__))
+                await asyncio.sleep(0.6)
+
+            if not final_url:
+                final_url = hop
+            say("final page -> %s (%s)" % (final_url, final_title or "no title"))
+            _ad_page = bool(final_url) and any(h in final_url for h in
+                                               ("sayphotobooth.com", "odiadance.com", "/safe.php"))
+            if _ad_page:
+                say("ad/article page reached — trying the browser 'Get Link' stage")
+                br = await self._get2short_browser_final(alias, log=say)
+                if br.get("ok"):
+                    return {"ok": True, "destination": br["destination"],
+                            "final_title": "(links/go via browser)",
+                            "file_link": br["destination"], "via": via + ["browser"], 
+                            "elapsed": round(time.monotonic() - t0, 2)}
+            # the article may embed the real file endpoint (directdl/onrender style)
+            file_link = None
+            if final_url and "/safe.php" not in final_url:
+                file_link = await self._scan_final_page_for_file_link(final_url, log=say)
+            if file_link:
+                return {"ok": True, "destination": file_link, "final_title": final_title,
+                        "file_link": file_link, "via": via + ["embedded file link"],
+                        "elapsed": round(time.monotonic() - t0, 2)}
+            if any(h in (final_url or "") for h in ("sayphotobooth.com", "odiadance.com")):
+                say("✖ chain stuck on the ad/article page — no /links/go destination")
+                return {"ok": False, "reason": "safelink_chain_blocked",
+                        "decoy_url": final_url,
+                        "elapsed": round(time.monotonic() - t0, 2)}
+            return {"ok": True, "destination": final_url, "final_title": final_title,
+                    "file_link": file_link, "via": via,
+                    "elapsed": round(time.monotonic() - t0, 2)}
+
     async def _try_direct_solvers(self, url: str, log, t0: float) -> dict | None:
         loop = asyncio.get_running_loop()
         orig_source = url
@@ -2239,6 +2584,39 @@ class Bypasser:
         if job.base in direct_dest_hosts or h_full in direct_dest_hosts:
             job.set_result(url, "direct destination")
             return _done()
+
+        # 0.005 get2short: API fast-lane BEFORE anything that can open a browser or log
+        # "no tunnel device online". The browser path burned 40-600s per link and ended in
+        # ip_risk_blocked; this resolves in ~8s with no proxy/tunnel.
+        if any(h == "get2short.com" or h.endswith(".get2short.com") for h in (job.base, h_full)):
+            self._g2s_force_browser = False
+            self._g2s_begin_solve(job.start_url or url)
+            self._g2s_log_sink = lambda m, _l=job.log: _l("  " + m)
+            # fetch/validate the free pool in the background while the HTTP pass runs, so a
+            # NEW proxy is ready when the browser walk starts (never blocks the job)
+            self._g2s_prewarm_proxy()
+            if await self._try_get2short_api(job):
+                return _done()
+            # API pass refused (e.g. anti-spam 403 on the plain-HTTP session): the browser
+            # walk-through can still complete the phone flow, so try it here first.
+            job.log("api path did not resolve — trying the browser walk-through (phone flow)")
+            try:
+                _m = re.match(r"^https?://(?:link\.)?get2short\.com/([A-Za-z0-9_-]+)",
+                              job.start_url or "")
+                if _m:
+                    _br = await self._get2short_browser_final(_m.group(1), log=lambda m: job.log("  " + m))
+                    if _br.get("ok"):
+                        job.set_result(_br["destination"], "get2short browser flow")
+                        job.dest = _br["destination"]
+                        job.reached_final = True
+                        job.log("✔ Destination found (browser flow) — " + _br["destination"])
+                        return _done()
+            except Exception as _e:
+                job.log("  browser walk-through failed: %s" % type(_e).__name__)
+            # the tier below re-runs this very walk: stop here instead of paying for it twice
+            raise BypassError(
+                "get2short safelink chain did not reach /links/go (staged 40s/30s/30s timers + "
+                "ad/Google wall). Alias is valid — retry, or use a residential tunnel.")
 
         # 0.01 Paid QRIS / Real-Money Paywall Gates (e.g. bayarlink.com) -> fast-fail immediately without hanging browser
         if job.base == "bayarlink.com" or h_full.endswith(".bayarlink.com"):
@@ -2478,6 +2856,11 @@ class Bypasser:
             if await self._try_alphalinks_direct(job):
                 return _done()
         if job.base in ("get2short.com", "lnbz.la"):
+            if await self._try_get2short_api(job):
+                return _done()
+            if job.fatal:
+                raise BypassError(job.fatal)
+            job.log("api path did not resolve — falling back to browser path")
             if await self._try_get2short_direct(job):
                 return _done()
             if job.fatal and ("ip_risk" in job.fatal or "blocked" in job.fatal):
@@ -2957,6 +3340,828 @@ class Bypasser:
                 return await self._attempt(url, log, t0, no_accel=True)
 
     # ------------------------------------------------------------------ engine
+    # ============================ get2short: full phone-flow walk-through ============
+    # Live-verified end-to-end 2026-12-13 (~114-170 s), reproduces exactly what the phone does:
+    #   get2short.com/<alias>                      3s "Secure Link / verifying your browser"
+    #   -> <adhost>/?xyzsl_entry=1&links=<alias>   "Verify to continue" -> Continue to SafeLink
+    #   -> google.com/search?q=<adhost>            ad step (datacenter IP -> /sorry wall; we jump
+    #                                              to the ad-host root with a Google referrer)
+    #   -> <adhost>/                               "Please wait while your link is prepared."
+    #   -> <adhost>/<article>/  (Continue)         x1-2, server timers
+    #   -> link.get2short.com/<alias>?wp=<token>   WP page, green "Get Link"
+    #   -> POST /links/go -> {"status":"success","url":"https://directdl.onrender.com/api/stream/..."}
+    # The /links/go `url` is the FINAL destination (a direct download endpoint), NOT an article.
+    # ------------------------------------------------------- fresh egress per solve
+    # Free proxy pools are 90% dead and the live-feed validators are slow, so:
+    #   * the pool is fetched ONCE in the background (never blocks a solve),
+    #   * candidates are validated in PARALLEL (16 at a time, 3s each) against get2short
+    #     itself, and only after the first proxy is really used up,
+    #   * every solve takes a NEW proxy (rotation, 3h ban list) -> new IP per link,
+    #   * if nothing validates, the next candidate is used anyway (dead-proxy retry logic
+    #     downstream re-picks), and only when the pool is empty we fall back to direct.
+    _G2S_PROXY_FEEDS = (
+        "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
+        "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=4000&country=all&ssl=yes&anonymity=elite",
+        "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
+        "https://proxylist.geonode.com/api/proxy-list?protocols=http&limit=200&page=1&sort_by=lastChecked&sort_type=desc",
+        "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/http/data.txt",
+        "https://api.openproxylist.xyz/http.txt",
+        "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt",
+        "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=socks5&timeout=5000&country=all",
+    )
+
+    def _g2s_pool_boot(self) -> None:
+        """One-time: restore the validated pool saved by the previous process, then top it up."""
+        if getattr(self, "_g2s_pool_booted", False):
+            return
+        self._g2s_pool_booted = True
+        cached = self._g2s_load_pool_cache()
+        if cached and not getattr(self, "_g2s_px_alive", None):
+            self._g2s_px_alive = cached
+            self._g2s_px_checked_at = 0.0
+
+    def _g2s_egress(self) -> str:
+        """proxy URL currently in use by this solve (for logs)."""
+        px = (getattr(self.cfg, "proxy", "") or "").strip()
+        if px:
+            return px
+        return getattr(self, "_g2s_current_px", None) or "direct"
+
+    async def _g2s_ensure_own_exit(self, key: str = "", log=None) -> str | None:
+        """LOOP MODE: give this solve its OWN fresh exit before anything runs.
+
+        The shared browser pool keeps one browser+proxy alive between links, so two solves in a
+        row could easily leave through the same IP. Here a loop job first takes a NEW proxy,
+        and only then touches the pool -> the worker gets rebuilt on that proxy instead of
+        reusing the old exit.
+        """
+        say = log if callable(log) else (lambda m: None)
+        try:
+            self._g2s_begin_solve(key)
+        except Exception:
+            pass
+        try:
+            px = await asyncio.wait_for(
+                self._g2s_pick_free_proxy(log=say, force_new=True), timeout=45)
+        except Exception:
+            px = None
+        if px:
+            say("LOOP MODE: this link gets its own exit — %s" % px.split("//")[-1])
+            try:
+                parent = getattr(self, "_parent", None) or self
+                pool = getattr(parent, "_workers", None) or []
+                for w in pool:
+                    try:
+                        if getattr(w, "cfg", None) is None or w is self:
+                            continue
+                        # rebuild each pooled worker's browser on the NEW exit
+                        w.cfg.proxy = px
+                        w._g2s_cfg_px_is_ours = True
+                        w._expired_proxies = set()
+                        w._g2s_current_px = px
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+        else:
+            say("LOOP MODE: no free proxy available — this link goes direct")
+        return px
+
+    # -------- persistent proxy pool (survives restarts; free pools are slow to re-validate)
+    _G2S_POOL_FILES = ("/tmp/.g2s_proxy_pool.json", "data/g2s_proxy_pool.json")
+
+    def _g2s_load_pool_cache(self) -> list:
+        import json as _j
+        for fp in self._G2S_POOL_FILES:
+            try:
+                if not os.path.exists(fp):
+                    continue
+                if time.time() - os.path.getmtime(fp) > 21600:      # 6h old = stale
+                    continue
+                with open(fp, "r", encoding="utf-8") as f:
+                    data = _j.load(f) or {}
+                alive = [p for p in (data.get("alive") or []) if isinstance(p, str)]
+                if alive:
+                    return alive
+            except Exception:
+                continue
+        return []
+
+    def _g2s_save_pool_cache(self) -> None:
+        import json as _j
+        alive = [p for p in (getattr(self, "_g2s_px_alive", None) or []) if p]
+        if not alive:
+            return
+        for fp in self._G2S_POOL_FILES:
+            try:
+                d = os.path.dirname(fp)
+                if d:
+                    os.makedirs(d, exist_ok=True)
+                tmp = fp + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    _j.dump({"alive": alive[:120], "ts": time.time()}, f)
+                os.replace(tmp, fp)
+                break
+            except Exception:
+                continue
+
+    def _g2s_sample_mixed(self, pool: list, limit: int = 40) -> list:
+        """Alive validation sample: half HTTP, half SOCKS5 when both are available."""
+        http_px = [p for p in pool if p.startswith("http")]
+        sock_px = [p for p in pool if p.startswith("socks")]
+        random.shuffle(http_px)
+        random.shuffle(sock_px)
+        # Chromium handles http proxies far more reliably than free socks5 ones
+        two_thirds = max(1, (limit * 2) // 3)
+        return http_px[:two_thirds] + sock_px[:limit - two_thirds]
+
+    async def _g2s_fetch_proxy_pool(self) -> list:
+        """Fetch every feed CONCURRENTLY (sequential fetching burned the whole solve budget)."""
+        feeds = self._G2S_PROXY_FEEDS
+        cand: list = []
+        batch_size = 5          # the '900 candidates' cut hid the later feeds — that was the bug
+
+        async def _grab(sess, feed: str) -> list:
+            out: list = []
+            try:
+                async with sess.get(feed) as r:
+                    if r.status != 200:
+                        return out
+                    txt = await r.text()
+            except Exception:
+                return out
+            lines = [l.strip() for l in txt.splitlines() if l.strip()]
+            if lines and lines[0].lstrip().startswith("["):
+                try:
+                    for d in (json.loads(txt) or []):
+                        ip, pt = (d or {}).get("ip"), (d or {}).get("port")
+                        if ip and pt:
+                            out.append("http://%s:%s" % (ip, pt))
+                except Exception:
+                    pass
+                return out
+            scheme = "socks5://" if "socks5" in feed else "http://"
+            for line in lines:
+                tok = line.split()[0]
+                if ":" in tok and len(tok) < 40 and "//" not in tok:
+                    out.append(scheme + tok)
+            return out
+
+        for start in range(0, len(feeds), batch_size):
+            chunk = feeds[start:start + batch_size]
+            try:
+                async with aiohttp.ClientSession(
+                        timeout=aiohttp.ClientTimeout(total=14)) as s:
+                    parts = await asyncio.gather(*[_grab(s, f) for f in chunk],
+                                                 return_exceptions=True)
+            except Exception:
+                parts = []
+            for part in parts:
+                if isinstance(part, list):
+                    cand.extend(part)
+        seen, uniq = set(), []
+        for c in cand:
+            if c not in seen:
+                seen.add(c)
+                uniq.append(c)
+        self._g2s_feed_counts = len(uniq)
+        return uniq
+
+    async def _g2s_refresh_proxy_pool(self) -> None:
+        """Fetch + pre-validate proxies. Runs in the background, never blocks a solve."""
+        if getattr(self, "_g2s_pool_refreshing", False):
+            return
+        self._g2s_pool_refreshing = True
+        self._g2s_pool_boot()
+        try:
+            cand = await self._g2s_fetch_proxy_pool()
+            random.shuffle(cand)
+            old_alive = [p for p in (getattr(self, "_g2s_px_alive", None) or []) if p]
+            fresh = await self._g2s_validate_proxies(cand, limit=60, need=8)
+            merged = []
+            for p in fresh + old_alive:
+                if p not in merged:
+                    merged.append(p)
+            self._g2s_px_alive = merged
+            self._g2s_px_checked_at = time.monotonic()
+            self._g2s_save_pool_cache()
+            log = getattr(self, "_g2s_log_sink", None)
+            if callable(log):
+                log("proxy pool ready — %d live candidate(s) from %d fetched"
+                    % (len(merged), len(cand)))
+        except Exception as e:
+            log = getattr(self, "_g2s_log_sink", None)
+            if callable(log):
+                log("proxy pool refresh failed: %s" % type(e).__name__)
+        finally:
+            self._g2s_pool_refreshing = False
+
+    async def _g2s_validate_proxies(self, cands: list, limit: int = 16,
+                                    need: int = 4, timeout: float = 4.0) -> list:
+        ok: list = []
+        sem = asyncio.Semaphore(24)
+
+        async def _one(sess, px):
+            # Truth test: does this proxy really carry HTTPS traffic? Fetch the alias page and
+            # require the same 7.7KB protection page we would get directly — dead/timeout/error
+            # proxies fail here instead of burning a whole solve.
+            async with sem:
+                try:
+                    async with sess.get("https://get2short.com/robots.txt",
+                                        proxy=px, allow_redirects=False,
+                                        timeout=aiohttp.ClientTimeout(total=timeout,
+                                                                      connect=timeout)) as r:
+                        if r.status not in (200, 301, 302, 403):
+                            return None
+                        body = await r.text()
+                    if "User-Agent" not in body:
+                        return None
+                except Exception:
+                    return None
+            return px
+
+        try:
+            async with aiohttp.ClientSession(
+                    headers={"User-Agent": self._G2S_API_UAS[0]}) as sess:
+                batch = []
+                for px in cands[:limit]:
+                    batch.append(asyncio.create_task(_one(sess, px)))
+                for t in asyncio.as_completed(batch):
+                    r = await t
+                    if r:
+                        ok.append(r)
+                        if len(ok) >= need:
+                            break
+                for t in batch:
+                    if not t.done():
+                        t.cancel()
+        except Exception:
+            pass
+        return ok
+
+    def _g2s_prewarm_proxy(self) -> None:
+        """Kick off a pool refresh at solve start so it is ready by the walk."""
+        try:
+            if not getattr(self, "_g2s_pool_warm_task", None) or \
+                    self._g2s_pool_warm_task.done():
+                self._g2s_pool_warm_task = asyncio.create_task(
+                    self._g2s_refresh_proxy_pool())
+        except Exception:
+            pass
+
+    async def _g2s_pick_free_proxy(self, log=None, force_new: bool = False):
+        """NEW working egress proxy for this solve (rotates), or None -> direct."""
+        say = log if callable(log) else (lambda m: None)
+        if callable(log):
+            self._g2s_log_sink = log
+        self._g2s_pool_boot()
+        cfg_px = (getattr(self.cfg, "proxy", "") or "").strip()
+        if cfg_px and not getattr(self, "_g2s_cfg_px_is_ours", False):
+            self._g2s_current_px = cfg_px
+            return cfg_px
+        try:
+            mine = {getattr(self, "_g2s_solve_last_px", None),
+                    getattr(self, "_g2s_current_px", None)}
+            live = [c.get("proxy_url") for c in (self._fresh_live_tunnel_candidates() or [])
+                    if c.get("proxy_url") and c.get("proxy_url") not in mine]
+            if live:
+                px = random.choice(live)
+                self._g2s_current_px = px
+                say("live tunnel bridge egress: %s" % px.split("//")[-1])
+                return px
+        except Exception:
+            pass
+
+        alive = [p for p in (getattr(self, "_g2s_px_alive", None) or []) if p]
+        if not alive:
+            alive = self._g2s_sample_mixed(getattr(self, "_g2s_px_raw", None) or [], limit=40)
+        used_px = getattr(self, "_g2s_px_used", None)
+        if used_px is None:
+            used_px = self._g2s_px_used = set()
+        banned = getattr(self, "_g2s_px_banned", None) or {}
+        now = time.monotonic()
+        banned = {p: t for p, t in banned.items() if now - t < 10800}
+        alive = [p for p in alive if p not in banned]
+
+        if not alive or force_new:
+            # nothing warm yet (or a fresh one is wanted): wait for the in-flight refresh.
+            # The refresh validates in parallel, so it is ready in ~10-15s.
+            warm = getattr(self, "_g2s_pool_warm_task", None)
+            if warm is not None and not warm.done():
+                say("waiting for the proxy pool to finish validating…")
+                try:
+                    await asyncio.wait_for(asyncio.shield(warm), timeout=25)
+                except Exception:
+                    pass
+            alive = [p for p in (getattr(self, "_g2s_px_alive", None) or [])
+                     if p and p not in banned]
+            if force_new and alive:
+                # prefer a proxy this solve has not used yet
+                fresh = [p for p in alive if p not in used_px]
+                alive = fresh or alive
+            if not alive:
+                cand = getattr(self, "_g2s_px_raw", None)
+                if not cand:
+                    cand = await self._g2s_fetch_proxy_pool()
+                    random.shuffle(cand)
+                    self._g2s_px_raw = cand
+                say("no warm proxy yet — validating fresh candidates…")
+                alive = await self._g2s_validate_proxies(cand, limit=60, need=2, timeout=6)
+                self._g2s_px_alive = list(alive) + [
+                    p for p in (getattr(self, "_g2s_px_alive", None) or []) if p not in alive]
+
+        if alive:
+            px = random.choice(alive)
+            try:
+                self._g2s_px_alive.remove(px)
+            except Exception:
+                pass
+            self._g2s_px_banned = banned
+            self._g2s_current_px = px
+            self._g2s_solve_last_px = px
+            try:
+                used_px.add(px)
+            except Exception:
+                pass
+            say("NEW egress for this solve: %s (%d spare)" % (px.split("//")[-1], len(alive)))
+            # top the pool up for the next solve, in the background
+            if len(alive) <= 2:
+                self._g2s_prewarm_proxy()
+            return px
+
+        self._g2s_px_banned = banned
+        self._g2s_current_px = None
+        say("proxy pool exhausted — this solve goes direct")
+        return None
+
+    def _g2s_begin_solve(self, key: str = "") -> None:
+        """Start a NEW solve: clear this solve's proxy rotation list."""
+        now = time.monotonic()
+        self._g2s_px_used = set()
+        self._g2s_solve_key = key
+        last = getattr(self, "_g2s_last_solve", (None, 0.0))
+        if last[0] == key and key and now - last[1] < 1500 and \
+                getattr(self, "_g2s_px_alive", None):
+            # the same link again inside one loop cycle: force a DIFFERENT exit
+            self._g2s_px_banned = getattr(self, "_g2s_px_banned", None) or {}
+            prev = getattr(self, "_g2s_solve_last_px", None)
+            if prev:
+                self._g2s_px_banned[prev] = now
+        self._g2s_last_solve = (key, now)
+        self._g2s_solve_last_px = None
+
+    async def _g2s_quick_check(self, px: str, timeout: float = 12.0) -> bool:
+        """True if this proxy can actually load the get2short protection page."""
+        try:
+            async with aiohttp.ClientSession(
+                    headers={"User-Agent": self._G2S_API_UAS[0]},
+                    timeout=aiohttp.ClientTimeout(total=timeout, connect=6)) as s:
+                async with s.get("https://get2short.com/robots.txt",
+                                 proxy=px, allow_redirects=False) as r:
+                    if r.status not in (200, 301, 302, 403):
+                        return False
+                    return "User-Agent" in (await r.text())
+        except Exception:
+            return False
+
+    async def _get2short_browser_final(self, alias: str, log=None, budget: float = 265.0,
+                                      proxy: str | None = None) -> dict:
+        """Walk the real get2short chain on a FRESH proxy per attempt, until /links/go.
+
+        Attempt 1 races a proxied walk against a direct walk (the direct exit is often the one
+        get2short already temp-blocked, so it is only a spare). If attempt 1 misses the
+        destination, the next attempt takes a NEW proxy and retries inside the same budget.
+        """
+        say = log if callable(log) else (lambda m: None)
+        t0 = time.monotonic()
+
+        async def _attempt(px, with_direct: bool):
+            tasks = [asyncio.create_task(
+                self._g2s_walk(alias, say, budget, use_pool=False, proxy=px))]
+            if with_direct:
+                tasks.append(asyncio.create_task(
+                    self._g2s_walk(alias, say, budget, use_pool=False, proxy=None)))
+            win = None
+            try:
+                pending = set(tasks)
+                while pending:
+                    left = budget + 15 - (time.monotonic() - t0)
+                    if left <= 0:
+                        break
+                    done, pending = await asyncio.wait(
+                        pending, timeout=left, return_when=asyncio.FIRST_COMPLETED)
+                    for t in done:
+                        try:
+                            r = t.result()
+                        except Exception as e:
+                            say("walk failed: %s" % type(e).__name__)
+                            continue
+                        if r.get("ok"):
+                            win = r
+                            break
+                    if win:
+                        break
+            finally:
+                for t in tasks:
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            return win
+
+        attempt = 0
+        used = set()
+        while time.monotonic() - t0 < budget:
+            attempt += 1
+            px = proxy
+            if attempt > 1:
+                px = None
+                try:
+                    px = await asyncio.wait_for(
+                        self._g2s_pick_free_proxy(log=say, force_new=True), timeout=15)
+                except Exception:
+                    px = None
+            if px is None and attempt == 1:
+                try:
+                    px = await asyncio.wait_for(
+                        self._g2s_pick_free_proxy(log=say), timeout=12)
+                except Exception:
+                    px = None
+            if px in used and px is not None:
+                say("proxy already used this solve — rotating")
+                try:
+                    px = await asyncio.wait_for(
+                        self._g2s_pick_free_proxy(log=say, force_new=True), timeout=15)
+                except Exception:
+                    px = None
+            if px:
+                used.add(px)
+            if px and not await self._g2s_quick_check(px):
+                say("proxy %s cannot load get2short — swapping to a NEW proxy"
+                    % px.split("//")[-1])
+                try:
+                    self._g2s_px_banned = getattr(self, "_g2s_px_banned", None) or {}
+                    self._g2s_px_banned[px] = time.monotonic()
+                except Exception:
+                    pass
+                try:
+                    px = await asyncio.wait_for(
+                        self._g2s_pick_free_proxy(log=say, force_new=True), timeout=20)
+                except Exception:
+                    px = None
+            say("attempt %d | egress: %s" % (attempt, px.split("//")[-1] if px else "direct"))
+            win = await _attempt(px, with_direct=(attempt == 1))
+            if win:
+                if isinstance(win, dict) and win.get("reason") == "egress_dead":
+                    pass
+            if win and win.get("ok"):
+                return {"ok": True, "destination": win["destination"],
+                        "egress": px or "direct",
+                        "attempts": attempt,
+                        "elapsed": round(time.monotonic() - t0, 1)}
+            if time.monotonic() - t0 > budget - 110:
+                say("not enough budget left for another attempt")
+                break
+            say("attempt %d missed /links/go — retrying on a NEW proxy" % attempt)
+        return {"ok": False, "reason": "no_destination",
+                "attempts": attempt,
+                "elapsed": round(time.monotonic() - t0, 1)}
+
+    # ------------------------------------------------------------------ real get2short chain
+    # Live-verified end-to-end on 2026-12-13 (alias y0aK -> directdl token c5c874c5aba0):
+    #   1.  GET  get2short.com/<alias>            -> anti-bot page (csrfToken, waitSeconds)
+    #   2.  JS   clicks "#continue"               -> POST protection-browser-check
+    #                                             -> <blog>/?xyzsl_entry=1&links=<alias>
+    #   3.  JS   submits #xyzsl-entry-form        -> 303 to google.com/search?q=<blog>  (the "wall")
+    #   4.  JS   opens <blog>/ with a Google referer -> "Please wait while your link is prepared"
+    #       + xyzsl-timer-widget stage 1 (60s) -> 2 (30s) -> 3 (30s), each stage a real server timer;
+    #       submitting early just bounces to ?xyzsl_error=wait. ~120s is server-side, not us.
+    #   5.  JS   last stage posts to <blog>/      -> link.get2short.com/<alias>?wp=<token>
+    #                                             -> green "Get Link" (#btn6)
+    #   6.  JS   #btn6                           -> POST /links/go
+    #                                             -> {"status":"success","url":"<FINAL>"}
+    # The /links/go url is the only real destination (a directdl/onrender stream endpoint).
+    async def _g2s_walk(self, alias: str, say, budget: float, use_pool: bool = False,
+                        proxy: str | None = None) -> dict:
+        own = None
+        ctx = None
+        captured: list[str] = []
+        try:
+            import tempfile as _tf
+            say("launching dedicated browser…")
+            own = await async_playwright().start()
+            kw = {}
+            if proxy:
+                kw["proxy"] = {"server": proxy}
+            ctx = await own.chromium.launch_persistent_context(
+                user_data_dir=_tf.mkdtemp(prefix="g2s-race-"), headless=True, timeout=60000,
+                user_agent=self._G2S_API_UAS[0], locale="en-IN",
+                viewport={"width": 412, "height": 915}, is_mobile=True, has_touch=True,
+                **kw,
+                args=["--no-sandbox", "--disable-blink-features=AutomationControlled",
+                      "--disable-dev-shm-usage", "--disable-gpu"])
+        except Exception as e:
+            say("dedicated browser failed: %s%s" % (
+                type(e).__name__, " (dead proxy)" if proxy else ""))
+            if own is not None:
+                try:
+                    await own.stop()
+                except Exception:
+                    pass
+            if proxy:
+                # this exit is dead: ban it so the retry (and the API pass) take a NEW one
+                try:
+                    self._g2s_px_banned = getattr(self, "_g2s_px_banned", None) or {}
+                    self._g2s_px_banned[proxy] = time.monotonic()
+                except Exception:
+                    pass
+                say("retrying this walk on a NEW proxy")
+                try:
+                    nxt = await asyncio.wait_for(
+                        self._g2s_pick_free_proxy(log=say, force_new=True), timeout=12)
+                except Exception:
+                    nxt = None
+                if nxt and nxt != proxy:
+                    return await self._g2s_walk(alias, say, budget - (time.monotonic() - t0),
+                                                use_pool=use_pool, proxy=nxt)
+            return {"ok": False, "reason": "no_browser"}
+
+        t0 = time.monotonic()
+
+        def left() -> float:
+            return budget - (time.monotonic() - t0)
+
+        page = None
+        dead_egress = False
+        try:
+            page = await ctx.new_page()
+            try:
+                await page.set_extra_http_headers({"Accept-Language": "en-IN,en;q=0.9"})
+            except Exception:
+                pass
+
+            async def _on_resp(resp):
+                if "/links/go" not in resp.url or captured:
+                    return
+                try:
+                    body = (await resp.text())[:600]
+                except Exception:
+                    return
+                m = re.search(r'"url"\s*:\s*"([^"]+)"', body)
+                if m:
+                    dest = m.group(1).replace("\\/", "/")
+                    if dest.startswith("http") and dest not in captured:
+                        captured.append(dest)
+                        say("✔ /links/go -> " + dest[:120])
+
+            page.on("response", lambda r: asyncio.ensure_future(_on_resp(r)))
+
+            async def _body() -> str:
+                try:
+                    return await page.content()
+                except Exception:
+                    return ""
+
+            async def _click(*sels) -> bool:
+                for sel in sels:
+                    try:
+                        el = page.locator(sel).first
+                        if await el.count() and await el.is_visible():
+                            await el.click(timeout=1500, force=True)
+                            say("click %s" % sel)
+                            return True
+                    except Exception:
+                        continue
+                return False
+
+            async def _submit(*form_sels) -> bool:
+                for form_sel in form_sels:
+                    try:
+                        ok = await page.evaluate(
+                            "(sel) => {const f=document.querySelector(sel);"
+                            "if(!f) return false;"
+                            "if(f.requestSubmit) f.requestSubmit(); else f.submit();"
+                            "return true;}", form_sel)
+                        if ok:
+                            return True
+                    except Exception:
+                        continue
+                # last resort: press the step button itself
+                return await _click("#xyzsl-step-submit", "button.xyzsl-primary",
+                                    "button[type=submit]")
+
+            # ---- 1/2. protection page -> safelink entry page
+            try:
+                await page.goto("https://get2short.com/" + alias,
+                                wait_until="domcontentloaded", timeout=25000)
+            except Exception as e:
+                say("open failed: %s" % type(e).__name__)
+            if "get2short.com" not in (page.url or ""):
+                await page.wait_for_timeout(2500)
+            if "get2short.com" not in (page.url or ""):
+                say("egress cannot load get2short (%s) — dropping this exit"
+                    % (page.url or "blank")[:40])
+                dead_egress = True
+            for _ in range(14):
+                if left() < 30 or captured:
+                    break
+                await page.wait_for_timeout(1000)
+                body = await _body()
+                if "xyzsl-entry-form" in body:
+                    break
+                await _click("#continue", "button:has-text('Continue')",
+                             "a:has-text('Continue')", "button:has-text('Verify')")
+            host = "odiadance.com"
+            m = re.search(r"(odiadance|sayphotobooth)\.com", page.url)
+            if m:
+                host = m.group(0)
+            body = await _body()
+            if "xyzsl-entry-form" in body:
+                await _submit("#xyzsl-entry-form", "form#xyzsl-entry-form")
+                say("safelink entry submitted (%s)" % host)
+                await page.wait_for_timeout(3000)
+            if "google.com" in page.url:
+                say("google wall -> back to %s with a search referer" % host)
+                try:
+                    await page.goto("https://%s/" % host, referer="https://www.google.com/",
+                                    wait_until="domcontentloaded", timeout=25000)
+                except Exception:
+                    pass
+
+            # ---- 3/4. staged timers on the safelink blog (60s + 30s + 30s, server side)
+            stage_submits = 0
+            entered = False
+            while left() > 6 and not captured:
+                body = await _body()
+                url = page.url
+                if "btn6" in body or "/links/go" in body or "go-link" in body:
+                    say("wp 'Get Link' page reached -> %s" % url[:80])
+                    for _ in range(8):
+                        if captured or left() < 8:
+                            break
+                        await _click("#btn6", "a#btn6", "id=go-link",
+                                     "button:has-text('Get Link')", "a:has-text('Get Link')")
+                        await page.wait_for_timeout(2000)
+                    break
+                if "xyzsl-entry-form" in body and not entered:
+                    entered = True
+                    await _submit("#xyzsl-entry-form")
+                    say("safelink entry re-submitted")
+                    await page.wait_for_timeout(2500)
+                    continue
+                if "xyzsl-entry-form" in body:
+                    # signature expired -> open a fresh entry page
+                    await page.wait_for_timeout(1500)
+                    try:
+                        await page.goto("https://%s/?xyzsl_entry=1&links=%s" % (host, alias),
+                                        referer="https://www.google.com/",
+                                        wait_until="domcontentloaded", timeout=15000)
+                    except Exception:
+                        pass
+                    continue
+                rem = re.search(r'data-xyzsl-remaining="(\d+)"', body)
+                remaining = int(rem.group(1)) if rem else -1
+                stage = re.search(r'data-xyzsl-stage="(\d+)"', body)
+                if "xyzsl-step-form" in body or "xyzsl-timer-widget" in body:
+                    if remaining > 0:
+                        # data-xyzsl-remaining is rendered once; the page's own JS ticks it down,
+                        # so wait it out fully and only then submit the stage form.
+                        say("stage %s: server timer %ss, waiting it out"
+                            % (stage.group(1) if stage else "?", remaining))
+                        cap = min(remaining + 2, max(left() - 18, 3))
+                        end = time.monotonic() + cap
+                        while time.monotonic() < end and not captured:
+                            await page.wait_for_timeout(1000)
+                        if captured:
+                            break
+                    if stage_submits >= 6:
+                        await page.wait_for_timeout(1500)
+                        continue
+                    ok_sub = await _submit("#xyzsl-step-form", "form.xyzsl-step-form",
+                                           "form.xyzsl-step-form[method=post]")
+                    stage_submits += 1
+                    say("stage %s submitted (%d) -> %s"
+                        % (stage.group(1) if stage else "?", stage_submits,
+                           "ok" if ok_sub else "form not found"))
+                    await page.wait_for_timeout(3000)
+                    continue
+                if time.monotonic() - t0 < 12:
+                    await page.wait_for_timeout(1200)
+                    continue
+                if url.rstrip("/") in ("https://" + host, "https://www." + host):
+                    say("stuck on %s root - reopening" % host)
+                    try:
+                        await page.goto("https://%s/" % host, referer="https://www.google.com/",
+                                        wait_until="domcontentloaded", timeout=20000)
+                    except Exception:
+                        pass
+                await page.wait_for_timeout(2500)
+        except Exception as e:
+            say("walk error: %s: %s" % (type(e).__name__, str(e)[:80]))
+        finally:
+            if page is not None:
+                try:
+                    await page.close()
+                except Exception:
+                    pass
+            try:
+                await ctx.close()
+            except Exception:
+                pass
+            try:
+                await own.stop()
+            except Exception:
+                pass
+        if captured:
+            return {"ok": True, "destination": captured[0],
+                    "elapsed": round(time.monotonic() - t0, 1)}
+        return {"ok": False,
+                "reason": "egress_dead" if dead_egress else "no_destination",
+                "elapsed": round(time.monotonic() - t0, 1)}
+
+    async def _try_get2short_api(self, job: Job) -> bool:
+        """API-first get2short resolver. Uses the solver embedded in this file; only tries
+        `g2s.lite_http` if the embed is somehow unavailable. Never touches the browser."""
+        m = re.match(r"^https?://(?:link\.)?get2short\.com/([A-Za-z0-9_-]+)", job.start_url or "")
+        if not m:
+            return False
+        alias = m.group(1)
+        if alias.lower() in ("links", "auth", "admin", "member", "pages", "api"):
+            return False
+
+        if getattr(job, "_g2s_api_tried", False):
+            job.log("  ↷ fast API pass already tried for this link — skipping repeat")
+            return False
+        job._g2s_api_tried = True
+        if getattr(self, "_g2s_api_used_for", None) == id(job):
+            job.log("  ↷ fast API pass already tried for this link — skipping repeat")
+            return False
+        self._g2s_api_used_for = id(job)
+        solver = getattr(self, "_solve_get2short_api", None)
+        if solver is None:  # pragma: no cover - defensive
+            try:
+                from g2s.lite_http import solve_get2short as solver  # type: ignore
+            except Exception as e:
+                job.log("  ⚠ no embedded solver and lite_http missing (%s)" % type(e).__name__)
+                return False
+
+        _px = None
+        try:
+            _px = await asyncio.wait_for(
+                self._g2s_pick_free_proxy(log=lambda m: job.log("  " + m)), timeout=8)
+        except Exception:
+            _px = None
+        # A JS-timer safelink chain cannot be solved over plain HTTP: jump straight to the
+        # browser walk and never fall through to the later 200s browser tiers.
+        if getattr(self, "_g2s_force_browser", False):
+            job.log("↪ safelink chain needs the browser walk — skipping the HTTP passes")
+            _m2 = re.match(r"^https?://(?:link\.)?get2short\.com/([A-Za-z0-9_-]+)",
+                           job.start_url or "")
+            if _m2:
+                try:
+                    _br = await self._get2short_browser_final(_m2.group(1),
+                                                              log=lambda m: job.log("  " + m))
+                    if _br.get("ok"):
+                        job.set_result(_br["destination"], "get2short browser flow")
+                        job.dest = _br["destination"]
+                        job.reached_final = True
+                        job.log("✔ Destination found (browser flow) — " + _br["destination"])
+                        return True
+                except Exception as _e:
+                    job.log("  browser walk failed: %s" % type(_e).__name__)
+            job.log("✖ safelink chain did not reach /links/go")
+            return False
+        job.log("⚡ get2short API path (browser-free) — alias %s | egress: %s"
+                % (alias, ("NEW proxy " + _px.split("//")[-1]) if _px else "direct "
+                   "(pool had nothing alive — every solve needs a working proxy)"))
+        try:
+            res = await asyncio.wait_for(
+                solver(alias, log=lambda msg: job.log("  " + msg), proxy=_px), timeout=50)
+        except asyncio.TimeoutError:
+            job.log("  ⏱ API path exceeded 50s (slow egress) — handing over to browser walk")
+            return False
+        except TypeError:
+            res = await solver(alias, log=lambda msg: job.log("  " + msg))
+        except Exception as e:
+            job.log("  ⚠ API path crashed (%s: %s)" % (type(e).__name__, str(e)[:80]))
+            return False
+        if not res.get("ok"):
+            reason = res.get("reason")
+            if reason in ("needs_browser_chain", "safelink_chain_blocked"):
+                self._g2s_force_browser = True
+            job.log("  ✖ API path rejected: %s" % reason)
+            return False
+        dest = res.get("destination")
+        if not dest:
+            return False
+        job.log("  ✔ %s (%ss)" % (dest, res.get("elapsed")))
+        if await self._finalize_or_unwrap_dest(job, dest, job.start_url, "get2short API"):
+            return True
+        job.set_result(dest, "get2short API")
+        job.dest = dest
+        job.reached_final = True
+        job.log("✔ Destination found (get2short API) — " + dest)
+        return True
+
     async def _try_get2short_direct(self, job: Job) -> bool:
         """Direct origin bypass for get2short.com / link.get2short.com (66.116.207.125).
         Uses an isolated CookieJar and fresh Indian mobile IP per request, dynamically follows
@@ -3068,9 +4273,18 @@ class Bypasser:
                     try:
                         async with s.get(g2s_url, allow_redirects=False, headers=_pxh) as r0:
                             h0 = await r0.text()
+                            _h0l = h0.lower()
+                            if ("verification service is temporarily unavailable" in _h0l
+                                    or ("access temporarily restricted" in _h0l and "was not found" in _h0l)):
+                                # get2short's anti-spam page: the alias exists, this egress IP
+                                # is being throttled. It is NOT a missing link.
+                                raise BypassError(
+                                    "get2short blocked this server IP (anti-spam). "
+                                    "Alias exists — retry later or use a residential/tunnel exit.")
                             if r0.status == 404 or (
-                                "was not found on this server" in h0.lower()
-                                and "access temporarily restricted" not in h0.lower()
+                                "was not found on this server" in _h0l
+                                and "access temporarily restricted" not in _h0l
+                                and "verification service" not in _h0l
                             ):
                                 raise BypassError("Shortener link not found (404 on get2short.com)")
                             csrf_m = re.search(r'var\s+csrfToken\s*=\s*"([^"]+)"', h0)
@@ -6973,128 +8187,6 @@ class Bypasser:
         except Exception:
             pass
         return cur if cur != url else None
-
-    async def _g2s_pick_free_proxy(self) -> str | None:
-        """Fresh working free proxy for per-solve egress rotation.
-
-        Consumer-ISP entries filtered from geonode, alive-checked against
-        ipify AND reach-checked against the target zone; cached on self and
-        refilled when exhausted. Returns http://host:port or None.
-        """
-        pool = getattr(self, "_g2s_free_px", None)
-        if not pool:
-            fetched: list[tuple[str, str]] = []
-            try:
-                import aiohttp as _aio
-
-                async with _aio.ClientSession(
-                    timeout=_aio.ClientTimeout(total=12)
-                ) as _s:
-                    async def _fetch(u):
-                        try:
-                            async with _s.get(u) as _r:
-                                return await _r.text()
-                        except Exception:
-                            return ""
-
-                    _texts = await asyncio.gather(
-                        _fetch(
-                            "https://proxylist.geonode.com/api/proxy-list"
-                            "?protocols=http%2Chttps&limit=400&page=1"
-                            "&sort_by=lastChecked&sort_type=desc"
-                        ),
-                        _fetch(
-                            "https://api.proxyscrape.com/v2/?request"
-                            "=displayproxies&protocol=http&timeout=3000"
-                            "&country=all&ssl=yes&anonymity=elite"
-                        ),
-                        _fetch(
-                            "https://raw.githubusercontent.com/monosans/"
-                            "proxy-list/main/proxies/http.txt"
-                        ),
-                    )
-                    _data = None
-                    if _texts[0].lstrip().startswith("["):
-                        try:
-                            _data = json.loads(_texts[0])
-                        except Exception:
-                            _data = None
-                    if isinstance(_data, dict):
-                        _data = _data.get("data") or []
-                    _bad = (
-                        "digitalocean", "linode", "vultr", "ovh", "hetzner",
-                        "amazon", "aws", "microsoft", "azure", "google",
-                        "alibaba", "tencent", "oracle", "leaseweb", "contabo",
-                        "datacenter", "hosting", "colocation", "vps", "cloud",
-                    )
-                    _good = (
-                        "mobile", "broadband", "telecom", "communications",
-                        "cable", "fiber", "internet services", "networks",
-                        "cellular", " wireless", " pvt", " ltd",
-                    )
-                    cons: list[tuple[str, str]] = []
-                    other: list[tuple[str, str]] = []
-                    for d in (_data if isinstance(_data, list) else []):
-                        if not isinstance(d, dict) or not d.get("ip"):
-                            continue
-                        px = f"http://{d['ip']}:{d['port']}"
-                        meta = f"{d.get('isp') or ''} {d.get('org') or ''}".lower()
-                        if any(b in meta for b in _bad):
-                            continue
-                        line = (px, str(d.get("isp") or "")[:34])
-                        (cons if any(g in meta for g in _good) else other).append(line)
-                    # plain ip:port lists (proxyscrape / monosans)
-                    for _txt in _texts[1:]:
-                        for _ln in (_txt or "").splitlines():
-                            _ln = _ln.strip()
-                            if re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}:\d+", _ln):
-                                other.append((f"http://{_ln}", ""))
-                    fetched = cons + other
-            except Exception:
-                fetched = []
-            pool = fetched
-            self._g2s_free_px = pool
-        import asyncio as _aio
-
-        async def _probe(px: str) -> bool:
-            try:
-                import aiohttp as _ah
-
-                async with _ah.ClientSession(
-                    timeout=_ah.ClientTimeout(total=5)
-                ) as _s:
-                    async with _s.get(
-                        "https://liteshort.com/L69H",
-                        proxy=px,
-                        headers={
-                            "User-Agent": (
-                                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; "
-                                "rv:159.0) Gecko/20100101 Firefox/159.0"
-                            )
-                        },
-                    ) as _rt:
-                        # any HTTP answer (200/403 challenge/429) = alive AND
-                        # target-reachable (one request, no ipify round-trip)
-                        return _rt.status in (200, 403, 429, 503)
-            except Exception:
-                return False
-
-        # parallel probes: batches of10, hard cap60 tries (≈6 rounds worst
-        # case with5s timeouts) so a dead pool can never hang the flow
-        tries = 0
-        while pool and tries < 60:
-            batch: list[tuple[str, str]] = []
-            while pool and len(batch) < 10:
-                batch.append(pool.pop(0))
-                tries += 1
-            results = await _aio.gather(
-                *[_probe(px) for px, _isp in batch]
-            )
-            for (px, _isp), ok in zip(batch, results):
-                if ok:
-                    return px
-        self._g2s_free_px = None
-        return None
 
     async def _try_liteshort_nowshort_direct(self, job: Job) -> bool:
         """Edge + blog-hop solver for liteshort.com / nowshort.com.

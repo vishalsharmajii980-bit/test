@@ -31,6 +31,16 @@ from g2s.db import Database, ProtectedLinkError, norm_url
 from g2s.engine import Bypasser, BypassError, Config, parse_proxy, set_dynamic_rules
 from g2s.ws_tunnel import WsTunnelManager
 
+# Startup self-check: the get2short API solver must be present in the shipped image.
+try:
+    from g2s import lite_http as _lite_http_probe  # noqa: F401
+    SOLVER_MODULE_OK = True
+    _SOLVER_MODULE_ERR = ""
+except Exception as _e:  # pragma: no cover
+    SOLVER_MODULE_OK = False
+    _SOLVER_MODULE_ERR = f"{type(_e).__name__}: {_e}"
+
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 os.chdir(HERE)
 CFG_PATH = os.environ.get("G2S_CONFIG", os.path.join(HERE, "config.json"))
@@ -367,6 +377,8 @@ ai_engineer = AIEngineer(
 )
 bot.ai_engineer = ai_engineer
 bot.code_sync = code_sync
+# loop mode needs the live bypasser to take a NEW egress proxy per link before the resolve
+bot.bypasser = bypasser
 
 
 async def _on_proxy_expired(expired_px: str | None, err_msg: str):
@@ -1352,6 +1364,12 @@ async def on_startup(app: web.Application):
         print(f"🛡 Boot Anti-Rollback Guard: Restored {len(hydrated)} AI-updated file(s) from MongoDB: {hydrated}", flush=True)
     _apply_db_settings_to_cfg()
     bypasser._ensure_display()
+    if not SOLVER_MODULE_OK:
+        print(f"⚠ get2short API solver missing ({_SOLVER_MODULE_ERR}) — links will use the slow "
+              f"browser path. Fix: ship g2s/lite_http.py (solver is also embedded in g2s/engine.py).",
+              flush=True)
+    else:
+        print("✔ get2short API solver loaded (proxy-free fast path)", flush=True)
     print(f"Starting browser (headless={cfg.headless}, channel={cfg.browser_channel!r})…", flush=True)
     if cfg.proxy:
         print(f"Proxy configured: {mask_proxy(cfg.proxy)}", flush=True)
