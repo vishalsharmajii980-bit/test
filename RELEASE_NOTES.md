@@ -1,65 +1,75 @@
-# get2short engine — update 2026.12.14.1 (loop-mode proxy fix)
+# g2s-bot-update-2026.12.14.3
 
-Tumhare log (`logs.1797219194546.log`) se do cheezein saaf dikhi thi:
+## Round 3 — production log `logs.1797239540970.log` ke 3 critical bugs
 
-1. **Har solve `egress: direct` ja raha tha** — free-proxy validation hi solve se zyada time le rahi thi,
-   is liye picker `None` return kar deta tha aur poora chain datacenter IP se chalta tha
-   (is liye 03:28 aur 03:31 par `get2short is temporarily refusing this IP`).
-2. **Loop mode me per-link naya IP nahi tha** — Telegram loop ek hi shared browser pool + ek hi
-   proxy use karta hai, aur `cfg.proxy` set hone ke baad wahi IP agle sab links ke liye pin ho jata tha.
+### 1. `✔ /links/go` milne ke baad bhi job FAIL (capture丢失 / lost)
+**Log proof:** `04:59:33 ✔ /links/go -> …c5c874c5aba0` → `05:01:13 ✖ … did not reach /links/go`
+(wahi haal 05:31 run me: ✔ 231.5s → FAIL 287.8s)
 
-## Kya fix hua (is build me)
+Walk ne destination **capture kar liya** tha, par uske baad `page.close()`/
+`ctx.close()` ek **wedge hue browser par hang** ho gaya — result kabhi resolver
+tak pahuncha hi nahi, budget+15s par cancel hua, aur job fail ho gayi.
 
-### A. Proxy manager poora naya
-- **Parallel validation** — 24 concurrent checks, ek-ek proxy ka *asli bodies* test
-  (`get2short.com/robots.txt` par `User-Agent` body aani chahiye, warna dead). Pehle sequential
-  `robots.txt` 200/403 check tha jo junk proxies ko "alive" maan leta tha.
-- **Pool background me warm hota hai** (solve ke shuru me), solve uske liye wait nahi karta —
-  pehle `no working proxy right now - using direct connection` 8-21 s kha raha tha.
-- **Feed fetch ab concurrent** + 900-candidate cut hata diya (pehle sirf pehli 1-2 feeds
-  padhti thin, is liye pool 400 par atak jata tha). Ab ~8,800 candidates, socks5 feeds bhi.
-- **Persistent pool cache** (`/tmp/.g2s_proxy_pool.json`, 6h TTL) — restart ke baad bhi validated
-  proxies ready milte hain.
-- **Har solve naya proxy**: rotation list per-solve reset, 3h ban list, used proxy dobara nahi.
-- **Dead proxy = instant swap**: agar exit get2short load nahi kar pata to walk 2-3 s me exit drop
-  kar ke naye proxy par chalu ho jati hai (pehle 200 s waste hota tha).
-- Log me ab **asli egress** dikhta hai: `NEW proxy 102.244.78.61:8090` ya `direct`.
-  Agar direct hai to matlab pool me kuch alive nahi tha — ab wo hidden nahi rehta.
+**Fix:** cleanup me sab close `asyncio.wait_for` ke andar (page 5s / ctx 5s /
+driver 6s) — capture ke baad walk ≤16s me return karta hai, destination kabhi
+nahi phasta.
 
-### B. Loop mode (Telegram `/loop`)
-- `bot.py`: har link se pehle `_g2s_ensure_own_exit(url)` chalta hai -> us link ke liye
-  **naya proxy** pick hota hai, aur shared browser pool ke workers ka `cfg.proxy` us naye exit par
-  set hota hai, to pool ka purana browser naye IP se rebuild hota hai.
-- Same link loop me dobara aaye to us solve ka pichla proxy 3h ke liye ban ho jata hai —
-  same IP do cycles me repeat nahi hota.
-- `server.py`: `bot.bypasser = bypasser` wire kiya (iske bina loop ko live bypasser milta hi nahi tha).
+### 2. Boot crash-loop — headed browser bina X server ke
+**Log proof:** `05:05:38` aur `05:05:44` — `BypassError: Could not start browser`
+→ `Missing X server or $DISPLAY` → poora server restart → dobara crash.
 
-### C. Budget / speed
-- Walk budget **265 s** (chain ka floor ~160 s server timers hai: 40-60 + 30 + 30).
-- HTTP pass ka cap 75 s -> **50 s** (uska kaam sirf ye detect karna hai ki chain JS-timer wali hai).
-- Walk fail hone par job turant band hoti hai (pehle agli browser tier wahi walk dobara 200 s
-  chalati thi — wahi 342 s wala run tha).
+**Fix:** launch fail ho aur error X/DISPLAY se ho → `headless=True` par auto
+fallback + retry. Server kabhi crash-loop me nahi girega.
 
-## Test (is box par, 2026-12-14)
-- loop rotation: 3 solve, 3 alag exit — `54.37.231.212:42313`, `socks5://34.220.80.147:34889`,
-  `103.195.65.170:80` (confirmed: publicly visible IP badla).
-- end-to-end (loop jaise, own exit ke saath):
-  alias iRiz -> **310 s** -> `https://directdl.onrender.com/api/stream/9750eca37f6f`
-  (log me `attempt 1 | egress: 195.5.168.195:8080`, `✔ /links/go`)।
-- proxy-less direct baseline isi box par 163-180 s tha; free-proxy exit thoda slow hai par
-  **naya IP** milta hai — jo tumhari requirement thi. VPS par (2 GB se zyada RAM) ye ~170-200 s
-  par baith jana chahiye.
+### 3. 28-minute silent hang (09:09 run)
+**Log proof:** `09:09:17 open failed: Error` ke baad log me **kuch nahi** — walk
+`page.content()` (unbounded) par wedge ho gaya; watchdog chal hi nahi paya.
 
-## Deploy
-```
-unzip g2s-bot-update-2026.12.14.1.zip -d /tmp/upd
+**Fix:** walk ke SAARE awaits bounded ab:
+`page.content()` 8s · `new_page` 15s · `evaluate` 6s · `click/count/is_visible`
+4-6s · `resp.text()` 8s · `add_init_script`/headers 5s · `playwright.start()` 30s.
+Koi bhi ek operation hang kare toh walk aage badhta hai ya rotate karta hai —
+kabhi silent nahi.
+
+### Plus (isi round me)
+- **Stalled-transfer detect (6s):** page fully self-contained hai (inline JS,
+  zero external resources) → DOM me `csrfToken` = HTML **poori aayi**. Free proxy
+  pehla KB bhejkar stall kare toh 6s me hi drop (pehle 55s+ ghumta tha).
+- **Manual browser-check:** page ka apna auto-POST (3s countdown → verifyBrowser)
+  flaky exit par hang ho toh walk **khud** `/links/protection-browser-check`
+  submit karta hai (API-path contract: braveJs=0 + brands, 10s abort) → nextUrl
+  par goto. Fail ho toh ek reload (doosra connection), phir rotate.
+- **Dead proxy 3h ban:** `egress_dead` reason par ab proxy pool se 3h ke liye
+  ban — agla solve wahi mara proxy dobara nahi pick karega.
+- **API crash → ban:** 502/conn-error wala proxy turant 3h ban.
+- **API cap 50→40s** (slow egress walk ka budget na khaye).
+- **`--disable-quic`:** QUIC (UDP) proxy bypass karke DOMContentLoaded rok sakta
+  tha — off.
+
+### Test log (sandbox)
+- `run13.log` — SUCCESS 193s: decoy gate + stages + `✔ /links/go -> …9750eca37f6f`
+- `run17.log` — diagnostic: stall page head = **asli protection page** (proxy ne
+  HTML beech me chhoda) → isi se marker-gate + manual-check bane.
+- `run14-19` — aaj ke free proxies Chromium-par systematically fail (aiohttp pass
+  → browser timeout); rotation + watchdog + ban ne har baar **clean return**
+  kiya (koi hang nahi, koi silent nahi).
+
+### Deploy
+```bash
+unzip g2s-bot-update-2026.12.14.3.zip -d /tmp/upd
 cp -r /tmp/upd/g2s /tmp/upd/server.py /tmp/upd/Dockerfile /tmp/upd/requirements.txt \
-      /tmp/upd/cli.py /tmp/upd/run_g2s.py /tmp/upd/test_engine_route.py  <DEPLOY_ROOT>/
+      /tmp/upd/cli.py /tmp/upd/run_g2s.py /tmp/upd/test_engine_route.py <DEPLOY_ROOT>/
 ```
-`config.json` zip me nahi hai (tumhare secrets VPS par hi rahenge).
+1. Restart → admin me **Sync codebase**.
+2. `config.json` zip me nahi hai.
+3. Verify: `LOOP MODE: this link gets its own exit — <ip>`, `egress: NEW proxy <ip>`,
+   `✔ /links/go -> …` ke **1-2 second baad** `✔ Destination found` (pehle yahi
+   100s tak atak jaata tha), boot par `no working X display — retrying headless`
+   jaisi crash kabhi nahi.
 
-**Zaroori (tumhare log me dikha):** boot par
-`⬆ Boot: kept deploy g2s/engine.py (has newer features) and synced to MongoDB`
-aur `🛡 Boot Anti-Rollback Guard: Restored 2 AI-updated file(s) from MongoDB: ['server.py', 'Dockerfile']`
-— matlab MongoDB `code_files` tumhare local files ko override kar sakta hai. Naya code rakhne ke
-baad ek baar admin panel ka **Sync codebase** dabao, warna agla boot purana engine wapas le aayega.
+### Note — proxy quality
+Aaj ke free pool me Chromium-success rate low hai (aiohttp pass par browser
+timeout). Rotation/watchdog/ban isko jhelne ke liye banaye hain — har dead
+proxy ab 16-30s me drop hoti hai, 200s nahi. Reliable chahiye toh admin me
+**Proxy** field me ek rotating residential endpoint daalo — har solve usi se
+naya exit lega (wo bhi "naye IP per solve" contract follow karega).

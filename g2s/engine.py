@@ -1338,6 +1338,40 @@ class Bypasser:
 
     _tunnel_seen_device = False
 
+    # Runs INSIDE the stuck protection page: parses the page's own csrfToken and POSTs
+    # /links/protection-browser-check exactly like the API path (braveJs=0, Chrome brands
+    # only for non-Safari UAs) with a hard 10s abort. Returns nextUrl or "".
+    _G2S_MANUAL_CHECK_JS = r"""
+async ([alias, brands]) => {
+  const html = document.documentElement.innerHTML;
+  const cm = html.match(/csrfToken\s*=\s*"([a-f0-9]+)"/);
+  if (!cm) return '';
+  const p = new URLSearchParams();
+  p.set('alias', alias);
+  p.set('braveJs', '0');
+  brands.forEach((b, i) => {
+    p.set('brands[' + i + '][brand]', b[0]);
+    p.set('brands[' + i + '][version]', b[1]);
+  });
+  const c = new AbortController();
+  const t = setTimeout(() => c.abort(), 10000);
+  try {
+    const r = await fetch('/links/protection-browser-check', {
+      method: 'POST',
+      credentials: 'same-origin',
+      signal: c.signal,
+      headers: {
+        'X-Requested-With': 'XMLHttpRequest',
+        'X-CSRF-Token': cm[1],
+        'Accept': 'application/json, text/javascript, */*; q=0.01'
+      },
+      body: p
+    });
+    const j = await r.json();
+    return (j && j.status === 'success') ? String(j.nextUrl || '') : '';
+  } finally { clearTimeout(t); }
+}"""
+
     def _fresh_live_tunnel_candidates(self) -> list[dict]:
         """Re-fetch LIVE WS tunnel proxy candidates right now. Bridge URLs change on
         every WS reconnect, so a candidate captured at job start may be a dead port."""
@@ -1692,6 +1726,16 @@ class Bypasser:
                         break
                     except Exception as e:
                         last = e
+                        if not c.headless and any(
+                                k in str(e) for k in (
+                                    "X server", "DISPLAY", "ozone_platform_x11",
+                                    "The platform failed to initialize")):
+                            # Xvfb died / never started: fall back to headless instead of
+                            # crash-looping the whole server (prod saw 2 boots die this way)
+                            print("[g2s] no working X display — retrying headless",
+                                  flush=True)
+                            c.headless = True
+                            kw.pop("user_agent", None)
                         if self.ctx:
                             try:
                                 await asyncio.wait_for(self.ctx.close(), timeout=4.0)
@@ -3368,6 +3412,10 @@ class Bypasser:
         "https://api.openproxylist.xyz/http.txt",
         "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt",
         "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=socks5&timeout=5000&country=all",
+        # residential-quality: India-first (IN exits look like real users to an IN shortener)
+        # and uptime-sorted geonode (stable exits survive the whole 100s+ stage chain).
+        "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=5000&country=IN&ssl=yes&anonymity=elite",
+        "https://proxylist.geonode.com/api/proxy-list?protocols=http,socks5&limit=500&page=1&sort_by=upTime&sort_type=desc",
     )
 
     def _g2s_pool_boot(self) -> None:
@@ -3537,7 +3585,7 @@ class Bypasser:
             cand = await self._g2s_fetch_proxy_pool()
             random.shuffle(cand)
             old_alive = [p for p in (getattr(self, "_g2s_px_alive", None) or []) if p]
-            fresh = await self._g2s_validate_proxies(cand, limit=60, need=8)
+            fresh = await self._g2s_validate_proxies(cand, limit=400, need=12, timeout=8)
             merged = []
             for p in fresh + old_alive:
                 if p not in merged:
@@ -3556,25 +3604,36 @@ class Bypasser:
         finally:
             self._g2s_pool_refreshing = False
 
+    async def _g2s_px_carries_site(self, sess, px: str, timeout: float) -> bool:
+        """True only if the proxy really serves the get2short PROTECTION page (csrfToken).
+
+        robots.txt alone is not proof — captive portals and dead-end relays serve that too,
+        and a 403 means get2short REFUSES this IP (the walk would die on it), never accept."""
+        try:
+            async with sess.get("https://get2short.com/y0aK", proxy=px,
+                                allow_redirects=False,
+                                timeout=aiohttp.ClientTimeout(total=timeout,
+                                                              connect=timeout)) as r:
+                if r.status == 200 and "csrfToken" in (await r.text()):
+                    return True
+            # alias page gone (expired/404): strict robots fallback — 200 ONLY
+            async with sess.get("https://get2short.com/robots.txt", proxy=px,
+                                allow_redirects=False,
+                                timeout=aiohttp.ClientTimeout(total=timeout,
+                                                              connect=timeout)) as r2:
+                return r2.status == 200 and "User-Agent" in (await r2.text())
+        except Exception:
+            return False
+
     async def _g2s_validate_proxies(self, cands: list, limit: int = 16,
                                     need: int = 4, timeout: float = 4.0) -> list:
         ok: list = []
         sem = asyncio.Semaphore(24)
 
         async def _one(sess, px):
-            # Truth test: does this proxy really carry HTTPS traffic? Fetch the alias page and
-            # require the same 7.7KB protection page we would get directly — dead/timeout/error
-            # proxies fail here instead of burning a whole solve.
             async with sem:
                 try:
-                    async with sess.get("https://get2short.com/robots.txt",
-                                        proxy=px, allow_redirects=False,
-                                        timeout=aiohttp.ClientTimeout(total=timeout,
-                                                                      connect=timeout)) as r:
-                        if r.status not in (200, 301, 302, 403):
-                            return None
-                        body = await r.text()
-                    if "User-Agent" not in body:
+                    if not await self._g2s_px_carries_site(sess, px, timeout):
                         return None
                 except Exception:
                     return None
@@ -3619,19 +3678,8 @@ class Bypasser:
         if cfg_px and not getattr(self, "_g2s_cfg_px_is_ours", False):
             self._g2s_current_px = cfg_px
             return cfg_px
-        try:
-            mine = {getattr(self, "_g2s_solve_last_px", None),
-                    getattr(self, "_g2s_current_px", None)}
-            live = [c.get("proxy_url") for c in (self._fresh_live_tunnel_candidates() or [])
-                    if c.get("proxy_url") and c.get("proxy_url") not in mine]
-            if live:
-                px = random.choice(live)
-                self._g2s_current_px = px
-                say("live tunnel bridge egress: %s" % px.split("//")[-1])
-                return px
-        except Exception:
-            pass
-
+        # tunnel devices are OFF for get2short (owner directive): only the self-drawn
+        # residential header identity (API pass) + the validated proxy pool are used here.
         alive = [p for p in (getattr(self, "_g2s_px_alive", None) or []) if p]
         if not alive:
             alive = self._g2s_sample_mixed(getattr(self, "_g2s_px_raw", None) or [], limit=40)
@@ -3666,7 +3714,7 @@ class Bypasser:
                     random.shuffle(cand)
                     self._g2s_px_raw = cand
                 say("no warm proxy yet — validating fresh candidates…")
-                alive = await self._g2s_validate_proxies(cand, limit=60, need=2, timeout=6)
+                alive = await self._g2s_validate_proxies(cand, limit=120, need=6, timeout=8)
                 self._g2s_px_alive = list(alive) + [
                     p for p in (getattr(self, "_g2s_px_alive", None) or []) if p not in alive]
 
@@ -3710,21 +3758,16 @@ class Bypasser:
         self._g2s_last_solve = (key, now)
         self._g2s_solve_last_px = None
 
-    async def _g2s_quick_check(self, px: str, timeout: float = 12.0) -> bool:
+    async def _g2s_quick_check(self, px: str, timeout: float = 6.0) -> bool:
         """True if this proxy can actually load the get2short protection page."""
         try:
             async with aiohttp.ClientSession(
-                    headers={"User-Agent": self._G2S_API_UAS[0]},
-                    timeout=aiohttp.ClientTimeout(total=timeout, connect=6)) as s:
-                async with s.get("https://get2short.com/robots.txt",
-                                 proxy=px, allow_redirects=False) as r:
-                    if r.status not in (200, 301, 302, 403):
-                        return False
-                    return "User-Agent" in (await r.text())
+                    headers={"User-Agent": self._G2S_API_UAS[0]}) as s:
+                return await self._g2s_px_carries_site(s, px, timeout)
         except Exception:
             return False
 
-    async def _get2short_browser_final(self, alias: str, log=None, budget: float = 265.0,
+    async def _get2short_browser_final(self, alias: str, log=None, budget: float = 295.0,
                                       proxy: str | None = None) -> dict:
         """Walk the real get2short chain on a FRESH proxy per attempt, until /links/go.
 
@@ -3735,12 +3778,11 @@ class Bypasser:
         say = log if callable(log) else (lambda m: None)
         t0 = time.monotonic()
 
-        async def _attempt(px, with_direct: bool):
+        async def _attempt(px):
+            # ONE walk, ONE browser: the old direct race lane launched a 2nd Chromium on a
+            # 2GB box (OOM -> chrome-error mid-walk) and let the banned datacenter IP in.
             tasks = [asyncio.create_task(
                 self._g2s_walk(alias, say, budget, use_pool=False, proxy=px))]
-            if with_direct:
-                tasks.append(asyncio.create_task(
-                    self._g2s_walk(alias, say, budget, use_pool=False, proxy=None)))
             win = None
             try:
                 pending = set(tasks)
@@ -3809,16 +3851,22 @@ class Bypasser:
                 except Exception:
                     px = None
             say("attempt %d | egress: %s" % (attempt, px.split("//")[-1] if px else "direct"))
-            win = await _attempt(px, with_direct=(attempt == 1))
+            win = await _attempt(px)
             if win:
-                if isinstance(win, dict) and win.get("reason") == "egress_dead":
-                    pass
+                if isinstance(win, dict) and win.get("reason") == "egress_dead" and px:
+                    # this exit died mid-chain — keep it out of the pool for 3h so the
+                    # NEXT solve doesn't roll the same dead die
+                    try:
+                        self._g2s_px_banned = getattr(self, "_g2s_px_banned", None) or {}
+                        self._g2s_px_banned[px] = time.monotonic()
+                    except Exception:
+                        pass
             if win and win.get("ok"):
                 return {"ok": True, "destination": win["destination"],
                         "egress": px or "direct",
                         "attempts": attempt,
                         "elapsed": round(time.monotonic() - t0, 1)}
-            if time.monotonic() - t0 > budget - 110:
+            if time.monotonic() - t0 > budget - 175:
                 say("not enough budget left for another attempt")
                 break
             say("attempt %d missed /links/go — retrying on a NEW proxy" % attempt)
@@ -3845,10 +3893,11 @@ class Bypasser:
         own = None
         ctx = None
         captured: list[str] = []
+        t0 = time.monotonic()  # must exist before launch: the dead-proxy retry below maths on it
         try:
             import tempfile as _tf
             say("launching dedicated browser…")
-            own = await async_playwright().start()
+            own = await asyncio.wait_for(async_playwright().start(), timeout=30)
             kw = {}
             if proxy:
                 kw["proxy"] = {"server": proxy}
@@ -3858,7 +3907,11 @@ class Bypasser:
                 viewport={"width": 412, "height": 915}, is_mobile=True, has_touch=True,
                 **kw,
                 args=["--no-sandbox", "--disable-blink-features=AutomationControlled",
-                      "--disable-dev-shm-usage", "--disable-gpu"])
+                      "--disable-dev-shm-usage", "--disable-gpu", "--disable-quic",
+                      # some free exits MITM TLS with a bogus cert -> Chromium hard-fails
+                      # (chrome-error) while aiohttp validation passed them on another
+                      # connection; don't let a flaky MITM kill the whole walk
+                      "--ignore-certificate-errors"])
         except Exception as e:
             say("dedicated browser failed: %s%s" % (
                 type(e).__name__, " (dead proxy)" if proxy else ""))
@@ -3890,12 +3943,23 @@ class Bypasser:
         def left() -> float:
             return budget - (time.monotonic() - t0)
 
+        # every logged line proves the walk is progressing; the stage loop uses this to
+        # notice a stalled/slow exit instead of silently spinning until the budget ends
+        _last_talk = [time.monotonic()]
+        _orig_say = say
+
+        def say(m):  # noqa: F811 - deliberate shadow so nested helpers are tracked too
+            _last_talk[0] = time.monotonic()
+            _orig_say(m)
+
         page = None
         dead_egress = False
         try:
-            page = await ctx.new_page()
+            page = await asyncio.wait_for(ctx.new_page(), timeout=15)
             try:
-                await page.set_extra_http_headers({"Accept-Language": "en-IN,en;q=0.9"})
+                await asyncio.wait_for(
+                    page.set_extra_http_headers({"Accept-Language": "en-IN,en;q=0.9"}),
+                    timeout=5)
             except Exception:
                 pass
 
@@ -3903,7 +3967,7 @@ class Bypasser:
                 if "/links/go" not in resp.url or captured:
                     return
                 try:
-                    body = (await resp.text())[:600]
+                    body = (await asyncio.wait_for(resp.text(), timeout=8))[:600]
                 except Exception:
                     return
                 m = re.search(r'"url"\s*:\s*"([^"]+)"', body)
@@ -3916,8 +3980,10 @@ class Bypasser:
             page.on("response", lambda r: asyncio.ensure_future(_on_resp(r)))
 
             async def _body() -> str:
+                # a wedged renderer makes page.content() hang forever (seen in prod:
+                # 28 min of silence after "open failed") — 8s cap, empty means no progress
                 try:
-                    return await page.content()
+                    return await asyncio.wait_for(page.content(), timeout=8)
                 except Exception:
                     return ""
 
@@ -3925,8 +3991,10 @@ class Bypasser:
                 for sel in sels:
                     try:
                         el = page.locator(sel).first
-                        if await el.count() and await el.is_visible():
-                            await el.click(timeout=1500, force=True)
+                        cnt = await asyncio.wait_for(el.count(), timeout=4)
+                        if cnt and await asyncio.wait_for(el.is_visible(), timeout=4):
+                            await asyncio.wait_for(
+                                el.click(timeout=1500, force=True), timeout=6)
                             say("click %s" % sel)
                             return True
                     except Exception:
@@ -3936,11 +4004,11 @@ class Bypasser:
             async def _submit(*form_sels) -> bool:
                 for form_sel in form_sels:
                     try:
-                        ok = await page.evaluate(
+                        ok = await asyncio.wait_for(page.evaluate(
                             "(sel) => {const f=document.querySelector(sel);"
                             "if(!f) return false;"
                             "if(f.requestSubmit) f.requestSubmit(); else f.submit();"
-                            "return true;}", form_sel)
+                            "return true;}", form_sel), timeout=6)
                         if ok:
                             return True
                     except Exception:
@@ -3952,15 +4020,33 @@ class Bypasser:
             # ---- 1/2. protection page -> safelink entry page
             try:
                 await page.goto("https://get2short.com/" + alias,
-                                wait_until="domcontentloaded", timeout=25000)
+                                wait_until="domcontentloaded", timeout=20000)
             except Exception as e:
                 say("open failed: %s" % type(e).__name__)
             if "get2short.com" not in (page.url or ""):
-                await page.wait_for_timeout(2500)
+                await page.wait_for_timeout(1500)
             if "get2short.com" not in (page.url or ""):
                 say("egress cannot load get2short (%s) — dropping this exit"
                     % (page.url or "blank")[:40])
                 dead_egress = True
+            if dead_egress:
+                # this exit is useless: never walk the chain on it, hand back immediately so
+                # the resolver rotates to a NEW proxy inside the same budget
+                raise RuntimeError("egress_dead")
+            # The page is fully self-contained (inline JS only, no external resources), so
+            # csrfToken in the DOM == the HTML arrived COMPLETELY. Free proxies often send
+            # the first KB then stall — the inline script never runs, the Continue button
+            # (JS-injected) never appears. Detect that in 6s instead of idling to watchdog.
+            _html_ok = False
+            for _ in range(6):
+                if "csrfToken" in (await _body()):
+                    _html_ok = True
+                    break
+                await page.wait_for_timeout(1000)
+            if not _html_ok:
+                say("protection page never finished loading — dropping this exit")
+                dead_egress = True
+                raise RuntimeError("egress_dead")
             for _ in range(14):
                 if left() < 30 or captured:
                     break
@@ -3990,18 +4076,84 @@ class Bypasser:
             # ---- 3/4. staged timers on the safelink blog (60s + 30s + 30s, server side)
             stage_submits = 0
             entered = False
+            decoy_warned = False
+            prot_since = [0.0]
+            prot_check = [False]
             while left() > 6 and not captured:
                 body = await _body()
                 url = page.url
+                _u = url or ""
+                if "about:blank" in _u or "chrome-error" in _u:
+                    dead_egress = True
+                    say("page died mid-walk — rotating to a NEW proxy")
+                    raise RuntimeError("egress_dead")
+                if "?wp=" not in _u and ("csrfToken" in body or "protection-wrap" in body):
+                    # protection page still up (Continue never rendered/clicked the first
+                    # time — slow exit): keep hammering it instead of idling here
+                    if await _click("#continue", "button:has-text('Continue')",
+                                    "a:has-text('Continue')", "button:has-text('Verify')"):
+                        await page.wait_for_timeout(2500)
+                        continue
+                    # The page's own auto-POST (3s countdown -> verifyBrowser) hangs on
+                    # flaky exits and there is no button to click. Submit the browser check
+                    # OURSELVES from the page context — same contract as the API path.
+                    _now = time.monotonic()
+                    if prot_since[0] == 0.0:
+                        prot_since[0] = _now
+                    elif _now - prot_since[0] > 10 and not prot_check[0]:
+                        prot_check[0] = True
+                        say("protection auto-check stalled — submitting the browser check manually")
+                        _nu = ""
+                        try:
+                            _ua0 = self._G2S_API_UAS[0]
+                            _brs = [] if ("Safari/" in _ua0 and "Chrome" not in _ua0) \
+                                else random.sample(self._G2S_API_BRANDS, 3)
+                            _nu = await asyncio.wait_for(page.evaluate(
+                                _G2S_MANUAL_CHECK_JS, [alias, _brs]), timeout=15)
+                        except Exception:
+                            _nu = ""
+                        if isinstance(_nu, str) and _nu.startswith("http"):
+                            say("browser-check passed manually -> %s" % _nu[:70])
+                            try:
+                                await asyncio.wait_for(
+                                    page.goto(_nu, wait_until="domcontentloaded",
+                                              timeout=20000), timeout=25)
+                            except Exception:
+                                pass
+                            prot_since[0] = 0.0
+                            continue
+                        # manual submit failed — one reload gives the page's own flow
+                        # a second connection (flaky exits often recover on retry)
+                        try:
+                            await asyncio.wait_for(
+                                page.reload(wait_until="domcontentloaded",
+                                            timeout=15000), timeout=20)
+                        except Exception:
+                            pass
+                        prot_since[0] = 0.0
+                else:
+                    prot_since[0] = 0.0
                 if "btn6" in body or "/links/go" in body or "go-link" in body:
-                    say("wp 'Get Link' page reached -> %s" % url[:80])
-                    for _ in range(8):
-                        if captured or left() < 8:
-                            break
-                        await _click("#btn6", "a#btn6", "id=go-link",
-                                     "button:has-text('Get Link')", "a:has-text('Get Link')")
-                        await page.wait_for_timeout(2000)
-                    break
+                    # the safelink hosts (sayphotobooth/odiadance/adhost) embed the same
+                    # markers in their JS — clicking there resolves to the AD ARTICLE.
+                    # Only link.get2short.com/<alias>?wp=… is the real Get Link page.
+                    _wp_real = bool(re.search(
+                        r"https?://(?:[a-z0-9-]+\.)*get2short\.com/" + re.escape(alias)
+                        + r"(?:[/?#]|$)", url or "", re.I))
+                    if not _wp_real:
+                        if not decoy_warned:
+                            decoy_warned = True
+                            say("get-link marker on %s — not the wp page, ignoring decoy"
+                                % (url or "about:blank")[:70])
+                    else:
+                        say("wp 'Get Link' page reached -> %s" % url[:80])
+                        for _ in range(8):
+                            if captured or left() < 8:
+                                break
+                            await _click("#btn6", "a#btn6", "id=go-link",
+                                         "button:has-text('Get Link')", "a:has-text('Get Link')")
+                            await page.wait_for_timeout(2000)
+                        break
                 if "xyzsl-entry-form" in body and not entered:
                     entered = True
                     await _submit("#xyzsl-entry-form")
@@ -4038,6 +4190,11 @@ class Bypasser:
                         continue
                     ok_sub = await _submit("#xyzsl-step-form", "form.xyzsl-step-form",
                                            "form.xyzsl-step-form[method=post]")
+                    if not ok_sub:
+                        # flaky submit — retry right away instead of re-waiting the whole timer
+                        await page.wait_for_timeout(2000)
+                        ok_sub = await _submit("#xyzsl-step-form", "form.xyzsl-step-form",
+                                               "form.xyzsl-step-form[method=post]")
                     stage_submits += 1
                     say("stage %s submitted (%d) -> %s"
                         % (stage.group(1) if stage else "?", stage_submits,
@@ -4054,21 +4211,31 @@ class Bypasser:
                                         wait_until="domcontentloaded", timeout=20000)
                     except Exception:
                         pass
+                if time.monotonic() - _last_talk[0] > 55:
+                    dead_egress = True
+                    _head = re.sub(r"\s+", " ", (body or "")[:160])
+                    say("walk stalled 55s — rotating (page head: %s)" % _head)
+                    raise RuntimeError("egress_dead")
                 await page.wait_for_timeout(2500)
         except Exception as e:
-            say("walk error: %s: %s" % (type(e).__name__, str(e)[:80]))
+            if str(e) == "egress_dead":
+                say("this exit is dead — rotating to a NEW proxy")
+            else:
+                say("walk error: %s: %s" % (type(e).__name__, str(e)[:80]))
         finally:
+            # NEVER let cleanup eat a captured destination: prod showed ✔ /links/go at
+            # 230s then FAIL at 330s because close() wedged on a dead-proxy browser.
             if page is not None:
                 try:
-                    await page.close()
+                    await asyncio.wait_for(page.close(), timeout=5)
                 except Exception:
                     pass
             try:
-                await ctx.close()
+                await asyncio.wait_for(ctx.close(), timeout=5)
             except Exception:
                 pass
             try:
-                await own.stop()
+                await asyncio.wait_for(own.stop(), timeout=6)
             except Exception:
                 pass
         if captured:
@@ -4107,7 +4274,7 @@ class Bypasser:
         _px = None
         try:
             _px = await asyncio.wait_for(
-                self._g2s_pick_free_proxy(log=lambda m: job.log("  " + m)), timeout=8)
+                self._g2s_pick_free_proxy(log=lambda m: job.log("  " + m)), timeout=40)
         except Exception:
             _px = None
         # A JS-timer safelink chain cannot be solved over plain HTTP: jump straight to the
@@ -4135,14 +4302,21 @@ class Bypasser:
                    "(pool had nothing alive — every solve needs a working proxy)"))
         try:
             res = await asyncio.wait_for(
-                solver(alias, log=lambda msg: job.log("  " + msg), proxy=_px), timeout=50)
+                solver(alias, log=lambda msg: job.log("  " + msg), proxy=_px), timeout=40)
         except asyncio.TimeoutError:
-            job.log("  ⏱ API path exceeded 50s (slow egress) — handing over to browser walk")
+            job.log("  ⏱ API path exceeded 40s (slow egress) — handing over to browser walk")
             return False
         except TypeError:
             res = await solver(alias, log=lambda msg: job.log("  " + msg))
         except Exception as e:
             job.log("  ⚠ API path crashed (%s: %s)" % (type(e).__name__, str(e)[:80]))
+            if _px:
+                # a proxy that 502s/conn-errors the API pass is dead — ban it for 3h
+                try:
+                    self._g2s_px_banned = getattr(self, "_g2s_px_banned", None) or {}
+                    self._g2s_px_banned[_px] = time.monotonic()
+                except Exception:
+                    pass
             return False
         if not res.get("ok"):
             reason = res.get("reason")
