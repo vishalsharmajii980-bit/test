@@ -1336,6 +1336,23 @@ class Bypasser:
             "CF-IPCountry": "IN",
         }
 
+    @staticmethod
+    def _res_edge_headers(ip: str) -> dict:
+        """EDGE-facing identity (real DNS -> Cloudflare edge).
+
+        Live-tested 2026-12-14: sending CF-Connecting-IP to the CF edge gets an
+        instant 403 (the protection page refuses it), while True-Client-IP,
+        X-Forwarded-For and X-Real-IP pass untouched (200 + csrfToken). So the
+        self-generated header identity for edge traffic is these ONLY — the full
+        _res_ip_headers set (with CF-Connecting-IP) stays for origin-pinned paths.
+        """
+        return {
+            "True-Client-IP": ip,
+            "X-Forwarded-For": ip,
+            "X-Real-IP": ip,
+            "CF-IPCountry": "IN",
+        }
+
     _tunnel_seen_device = False
 
     # Runs INSIDE the stuck protection page: parses the page's own csrfToken and POSTs
@@ -2417,6 +2434,13 @@ async ([alias, brands]) => {
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Upgrade-Insecure-Requests": "1",
         }
+        # SELF-GENERATED header identity: fresh Indian residential IP per solve, sent
+        # edge-safe (see _res_edge_headers — CF-Connecting-IP gets a 403 from CF edge)
+        fake_ip = getattr(self, "_g2s_solve_res_ip", None)
+        if not fake_ip:
+            fake_ip = self._g2s_solve_res_ip = self._new_res_ip()
+        headers.update(self._res_edge_headers(fake_ip))
+        say("self-generated header identity: %s (direct egress)" % fake_ip)
         base = "https://get2short.com"
         url = base + "/" + alias
         t0 = time.monotonic()
@@ -2636,9 +2660,8 @@ async ([alias, brands]) => {
             self._g2s_force_browser = False
             self._g2s_begin_solve(job.start_url or url)
             self._g2s_log_sink = lambda m, _l=job.log: _l("  " + m)
-            # fetch/validate the free pool in the background while the HTTP pass runs, so a
-            # NEW proxy is ready when the browser walk starts (never blocks the job)
-            self._g2s_prewarm_proxy()
+            # free pool is FALLBACK-only now (self-generated header identity is the
+            # default egress) — it warms lazily on the first 403, never before
             if await self._try_get2short_api(job):
                 return _done()
             # API pass refused (e.g. anti-spam 403 on the plain-HTTP session): the browser
@@ -3436,44 +3459,29 @@ async ([alias, brands]) => {
         return getattr(self, "_g2s_current_px", None) or "direct"
 
     async def _g2s_ensure_own_exit(self, key: str = "", log=None) -> str | None:
-        """LOOP MODE: give this solve its OWN fresh exit before anything runs.
+        """LOOP MODE: give this solve its OWN self-generated header identity.
 
-        The shared browser pool keeps one browser+proxy alive between links, so two solves in a
-        row could easily leave through the same IP. Here a loop job first takes a NEW proxy,
-        and only then touches the pool -> the worker gets rebuilt on that proxy instead of
-        reusing the old exit.
+        Every solve draws a fresh Indian residential IP and sends it as
+        True-Client-IP / X-Forwarded-For / X-Real-IP on a DIRECT connection — no
+        shared exit, no free proxy. Returns None (no network proxy): the walk and
+        the API pass consume _g2s_solve_res_ip instead.
         """
         say = log if callable(log) else (lambda m: None)
         try:
             self._g2s_begin_solve(key)
         except Exception:
             pass
-        try:
-            px = await asyncio.wait_for(
-                self._g2s_pick_free_proxy(log=say, force_new=True), timeout=45)
-        except Exception:
-            px = None
-        if px:
-            say("LOOP MODE: this link gets its own exit — %s" % px.split("//")[-1])
+        ip = getattr(self, "_g2s_solve_res_ip", None)
+        if not ip:
             try:
-                parent = getattr(self, "_parent", None) or self
-                pool = getattr(parent, "_workers", None) or []
-                for w in pool:
-                    try:
-                        if getattr(w, "cfg", None) is None or w is self:
-                            continue
-                        # rebuild each pooled worker's browser on the NEW exit
-                        w.cfg.proxy = px
-                        w._g2s_cfg_px_is_ours = True
-                        w._expired_proxies = set()
-                        w._g2s_current_px = px
-                    except Exception:
-                        pass
+                ip = self._g2s_solve_res_ip = self._new_res_ip()
             except Exception:
-                pass
+                ip = None
+        if ip:
+            say("LOOP MODE: this link gets its own header identity — %s" % ip)
         else:
-            say("LOOP MODE: no free proxy available — this link goes direct")
-        return px
+            say("LOOP MODE: identity draw failed — this link goes direct")
+        return None
 
     # -------- persistent proxy pool (survives restarts; free pools are slow to re-validate)
     _G2S_POOL_FILES = ("/tmp/.g2s_proxy_pool.json", "data/g2s_proxy_pool.json")
@@ -3757,6 +3765,12 @@ async ([alias, brands]) => {
                 self._g2s_px_banned[prev] = now
         self._g2s_last_solve = (key, now)
         self._g2s_solve_last_px = None
+        # every solve gets a FRESH self-generated residential header identity
+        self._g2s_ip_blocked = False
+        try:
+            self._g2s_solve_res_ip = self._new_res_ip()
+        except Exception:
+            self._g2s_solve_res_ip = None
 
     async def _g2s_quick_check(self, px: str, timeout: float = 6.0) -> bool:
         """True if this proxy can actually load the get2short protection page."""
@@ -3778,11 +3792,11 @@ async ([alias, brands]) => {
         say = log if callable(log) else (lambda m: None)
         t0 = time.monotonic()
 
-        async def _attempt(px):
+        async def _attempt(px, ip=None):
             # ONE walk, ONE browser: the old direct race lane launched a 2nd Chromium on a
             # 2GB box (OOM -> chrome-error mid-walk) and let the banned datacenter IP in.
             tasks = [asyncio.create_task(
-                self._g2s_walk(alias, say, budget, use_pool=False, proxy=px))]
+                self._g2s_walk(alias, say, budget, use_pool=False, proxy=px, res_ip=ip))]
             win = None
             try:
                 pending = set(tasks)
@@ -3812,46 +3826,61 @@ async ([alias, brands]) => {
 
         attempt = 0
         used = set()
+        direct_misses = 0
+        # SELF-GENERATED header identity is the default egress (direct connection +
+        # fresh residential IP in True-Client-IP/XFF/X-Real-IP). The free pool only
+        # engages when get2short refuses this egress (403) or direct misses twice.
+        use_pool = bool(proxy) or bool(getattr(self, "_g2s_ip_blocked", False))
         while time.monotonic() - t0 < budget:
             attempt += 1
-            px = proxy
-            if attempt > 1:
-                px = None
-                try:
-                    px = await asyncio.wait_for(
-                        self._g2s_pick_free_proxy(log=say, force_new=True), timeout=15)
-                except Exception:
-                    px = None
-            if px is None and attempt == 1:
-                try:
-                    px = await asyncio.wait_for(
-                        self._g2s_pick_free_proxy(log=say), timeout=12)
-                except Exception:
-                    px = None
-            if px in used and px is not None:
-                say("proxy already used this solve — rotating")
-                try:
-                    px = await asyncio.wait_for(
-                        self._g2s_pick_free_proxy(log=say, force_new=True), timeout=15)
-                except Exception:
-                    px = None
-            if px:
-                used.add(px)
-            if px and not await self._g2s_quick_check(px):
-                say("proxy %s cannot load get2short — swapping to a NEW proxy"
-                    % px.split("//")[-1])
-                try:
-                    self._g2s_px_banned = getattr(self, "_g2s_px_banned", None) or {}
-                    self._g2s_px_banned[px] = time.monotonic()
-                except Exception:
-                    pass
-                try:
-                    px = await asyncio.wait_for(
-                        self._g2s_pick_free_proxy(log=say, force_new=True), timeout=20)
-                except Exception:
-                    px = None
-            say("attempt %d | egress: %s" % (attempt, px.split("//")[-1] if px else "direct"))
-            win = await _attempt(px)
+            px = None
+            ip = None
+            if use_pool:
+                px = proxy if attempt == 1 else None
+                if attempt > 1:
+                    try:
+                        px = await asyncio.wait_for(
+                            self._g2s_pick_free_proxy(log=say, force_new=True), timeout=15)
+                    except Exception:
+                        px = None
+                if px is None and attempt == 1:
+                    try:
+                        px = await asyncio.wait_for(
+                            self._g2s_pick_free_proxy(log=say), timeout=12)
+                    except Exception:
+                        px = None
+                if px in used and px is not None:
+                    say("proxy already used this solve — rotating")
+                    try:
+                        px = await asyncio.wait_for(
+                            self._g2s_pick_free_proxy(log=say, force_new=True), timeout=15)
+                    except Exception:
+                        px = None
+                if px:
+                    used.add(px)
+                if px and not await self._g2s_quick_check(px):
+                    say("proxy %s cannot load get2short — swapping to a NEW proxy"
+                        % px.split("//")[-1])
+                    try:
+                        self._g2s_px_banned = getattr(self, "_g2s_px_banned", None) or {}
+                        self._g2s_px_banned[px] = time.monotonic()
+                    except Exception:
+                        pass
+                    try:
+                        px = await asyncio.wait_for(
+                            self._g2s_pick_free_proxy(log=say, force_new=True), timeout=20)
+                    except Exception:
+                        px = None
+                say("attempt %d | egress: %s" % (attempt, px.split("//")[-1] if px else "direct"))
+            else:
+                # owner-configured egress always wins; otherwise direct + identity
+                _upx = (getattr(self.cfg, "proxy", "") or "").strip() or None
+                if _upx and not getattr(self, "_g2s_cfg_px_is_ours", False):
+                    px = _upx
+                ip = getattr(self, "_g2s_solve_res_ip", None) if attempt == 1 else None
+                say("attempt %d | egress: self-generated header identity %s%s" % (
+                    attempt, ip or "fresh", " (owner proxy)" if px else " (direct)"))
+            win = await _attempt(px, ip)
             if win:
                 if isinstance(win, dict) and win.get("reason") == "egress_dead" and px:
                     # this exit died mid-chain — keep it out of the pool for 3h so the
@@ -3863,13 +3892,21 @@ async ([alias, brands]) => {
                         pass
             if win and win.get("ok"):
                 return {"ok": True, "destination": win["destination"],
-                        "egress": px or "direct",
+                        "egress": px or ("header identity " + (ip or "fresh")),
                         "attempts": attempt,
                         "elapsed": round(time.monotonic() - t0, 1)}
+            if not use_pool:
+                direct_misses += 1
+                if getattr(self, "_g2s_ip_blocked", False) or direct_misses >= 2:
+                    use_pool = True
+                    say("switching to the free-pool fallback — %s" % (
+                        "get2short refused this egress (403)"
+                        if getattr(self, "_g2s_ip_blocked", False)
+                        else "direct header egress missed twice"))
             if time.monotonic() - t0 > budget - 175:
                 say("not enough budget left for another attempt")
                 break
-            say("attempt %d missed /links/go — retrying on a NEW proxy" % attempt)
+            say("attempt %d missed /links/go — retrying on a NEW egress" % attempt)
         return {"ok": False, "reason": "no_destination",
                 "attempts": attempt,
                 "elapsed": round(time.monotonic() - t0, 1)}
@@ -3889,7 +3926,7 @@ async ([alias, brands]) => {
     #                                             -> {"status":"success","url":"<FINAL>"}
     # The /links/go url is the only real destination (a directdl/onrender stream endpoint).
     async def _g2s_walk(self, alias: str, say, budget: float, use_pool: bool = False,
-                        proxy: str | None = None) -> dict:
+                        proxy: str | None = None, res_ip: str | None = None) -> dict:
         own = None
         ctx = None
         captured: list[str] = []
@@ -3935,7 +3972,7 @@ async ([alias, brands]) => {
                     nxt = None
                 if nxt and nxt != proxy:
                     return await self._g2s_walk(alias, say, budget - (time.monotonic() - t0),
-                                                use_pool=use_pool, proxy=nxt)
+                                                use_pool=use_pool, proxy=nxt, res_ip=res_ip)
             return {"ok": False, "reason": "no_browser"}
 
         t0 = time.monotonic()
@@ -3957,9 +3994,13 @@ async ([alias, brands]) => {
         try:
             page = await asyncio.wait_for(ctx.new_page(), timeout=15)
             try:
+                _id_ip = res_ip or self._new_res_ip()
+                _hdrs = {"Accept-Language": "en-IN,en;q=0.9"}
+                _hdrs.update(self._res_edge_headers(_id_ip))
                 await asyncio.wait_for(
-                    page.set_extra_http_headers({"Accept-Language": "en-IN,en;q=0.9"}),
-                    timeout=5)
+                    page.set_extra_http_headers(_hdrs), timeout=5)
+                say("self-generated header identity: %s%s" % (
+                    _id_ip, "" if proxy else " (direct)"))
             except Exception:
                 pass
 
@@ -4038,12 +4079,18 @@ async ([alias, brands]) => {
             # the first KB then stall — the inline script never runs, the Continue button
             # (JS-injected) never appears. Detect that in 6s instead of idling to watchdog.
             _html_ok = False
+            _gate_body = ""
             for _ in range(6):
-                if "csrfToken" in (await _body()):
+                _gate_body = await _body()
+                if "csrfToken" in _gate_body:
                     _html_ok = True
                     break
                 await page.wait_for_timeout(1000)
             if not _html_ok:
+                _lowg = (_gate_body or "").lower()
+                if "temporarily unavailable" in _lowg or "verification service" in _lowg:
+                    say("get2short is refusing this egress (403) — pool fallback needed")
+                    self._g2s_ip_blocked = True
                 say("protection page never finished loading — dropping this exit")
                 dead_egress = True
                 raise RuntimeError("egress_dead")
@@ -4271,12 +4318,6 @@ async ([alias, brands]) => {
                 job.log("  ⚠ no embedded solver and lite_http missing (%s)" % type(e).__name__)
                 return False
 
-        _px = None
-        try:
-            _px = await asyncio.wait_for(
-                self._g2s_pick_free_proxy(log=lambda m: job.log("  " + m)), timeout=40)
-        except Exception:
-            _px = None
         # A JS-timer safelink chain cannot be solved over plain HTTP: jump straight to the
         # browser walk and never fall through to the later 200s browser tiers.
         if getattr(self, "_g2s_force_browser", False):
@@ -4297,12 +4338,11 @@ async ([alias, brands]) => {
                     job.log("  browser walk failed: %s" % type(_e).__name__)
             job.log("✖ safelink chain did not reach /links/go")
             return False
-        job.log("⚡ get2short API path (browser-free) — alias %s | egress: %s"
-                % (alias, ("NEW proxy " + _px.split("//")[-1]) if _px else "direct "
-                   "(pool had nothing alive — every solve needs a working proxy)"))
+        job.log("⚡ get2short API path (browser-free) — alias %s | egress: "
+                "self-generated header identity (direct)" % alias)
         try:
             res = await asyncio.wait_for(
-                solver(alias, log=lambda msg: job.log("  " + msg), proxy=_px), timeout=40)
+                solver(alias, log=lambda msg: job.log("  " + msg), proxy=None), timeout=40)
         except asyncio.TimeoutError:
             job.log("  ⏱ API path exceeded 40s (slow egress) — handing over to browser walk")
             return False
@@ -4310,14 +4350,33 @@ async ([alias, brands]) => {
             res = await solver(alias, log=lambda msg: job.log("  " + msg))
         except Exception as e:
             job.log("  ⚠ API path crashed (%s: %s)" % (type(e).__name__, str(e)[:80]))
-            if _px:
-                # a proxy that 502s/conn-errors the API pass is dead — ban it for 3h
-                try:
-                    self._g2s_px_banned = getattr(self, "_g2s_px_banned", None) or {}
-                    self._g2s_px_banned[_px] = time.monotonic()
-                except Exception:
-                    pass
             return False
+        if not res.get("ok") and res.get("reason") == "get2short_ip_temp_block":
+            # get2short refused THIS egress — only now fall back to a pool proxy (once)
+            self._g2s_ip_blocked = True
+            job.log("  ↻ direct egress refused (403) — retrying through a pool proxy")
+            _px = None
+            try:
+                _px = await asyncio.wait_for(
+                    self._g2s_pick_free_proxy(log=lambda m: job.log("  " + m)), timeout=30)
+            except Exception:
+                _px = None
+            if _px:
+                try:
+                    res = await asyncio.wait_for(
+                        solver(alias, log=lambda msg: job.log("  " + msg),
+                               proxy=_px), timeout=40)
+                except asyncio.TimeoutError:
+                    job.log("  ⏱ proxy retry exceeded 40s — handing over to browser walk")
+                    return False
+                except Exception as e:
+                    job.log("  ⚠ proxy retry crashed (%s)" % type(e).__name__)
+                    try:
+                        self._g2s_px_banned = getattr(self, "_g2s_px_banned", None) or {}
+                        self._g2s_px_banned[_px] = time.monotonic()
+                    except Exception:
+                        pass
+                    return False
         if not res.get("ok"):
             reason = res.get("reason")
             if reason in ("needs_browser_chain", "safelink_chain_blocked"):

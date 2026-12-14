@@ -8,7 +8,7 @@ import importlib
 import os
 import pkgutil
 
-__version__ = "2026.12.14.3"
+__version__ = "2026.12.14.4"
 
 
 def iter_modules():
